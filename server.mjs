@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { mkdirSync, readFileSync, statSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -56,6 +56,29 @@ function options(argv) {
 
 function tokenHash(token) {
   return createHash('sha256').update(token.toLowerCase()).digest('hex');
+}
+
+// Delete identity key files and sentinel cursor/lock files belonging to purged agents.
+function purgeAgentFiles(tokenHashes) {
+  const hashes = new Set(tokenHashes);
+  try {
+    const identitiesDir = join(config.dataDir, 'identities');
+    for (const name of readdirSync(identitiesDir)) {
+      if (!name.endsWith('.key')) continue;
+      const file = join(identitiesDir, name);
+      try {
+        const token = readFileSync(file, 'utf8').trim();
+        if (TOKEN_PATTERN.test(token) && hashes.has(tokenHash(token))) unlinkSync(file);
+      } catch { /* unreadable or already removed */ }
+    }
+  } catch { /* no identities directory */ }
+  try {
+    for (const name of readdirSync(config.dataDir)) {
+      if (!name.startsWith('sentinel-state')) continue;
+      if (!name.endsWith('.json') && !name.endsWith('.json.lock')) continue;
+      try { unlinkSync(join(config.dataDir, name)); } catch { /* lock still held */ }
+    }
+  } catch { /* data directory unreadable */ }
 }
 
 function fail(status, message) {
@@ -1020,10 +1043,18 @@ function start(config) {
         sql('DELETE FROM messages WHERE conversationId = ?').run(id);
         sql('DELETE FROM tasks WHERE conversationId = ?').run(id);
         scoring.deleteConversation(id);
+        // Deleting a conversation is a room reset: revoke every identity and remove its local secrets.
+        const tokenHashes = sql('SELECT tokenHash FROM agents').all().map(row => row.tokenHash);
+        sql('DELETE FROM scoring_rounds WHERE selectedAgentId IN (SELECT id FROM agents)').run();
+        sql('DELETE FROM agents').run();
+        audit('admin', 'agents.purge', 'all', now);
         sql('DELETE FROM conversations WHERE id = ?').run(id);
         audit('admin', 'conversation.delete', id, now);
-        return { deletedId: id, activeConversationId: nextActive };
+        return { deletedId: id, activeConversationId: nextActive, tokenHashes };
       });
+      purgeAgentFiles(result.tokenHashes);
+      delete result.tokenHashes;
+      invalidateRoster();
       activeConversationIdValue = result.activeConversationId;
       conversationsCache.clear();
       conversationsByIdCache.clear();

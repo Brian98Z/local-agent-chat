@@ -18,7 +18,7 @@
 | --- | --- |
 | `server.mjs` | HTTP、认证、SQLite 初始化迁移、消息过滤、任务状态机、事件长等待、关闭处理 |
 | `mcp.mjs` | stdio JSON-RPC、工具 schema、CLI 单次调用、`chat_ready` 状态/心跳汇总、`chat_search` 历史检索、语言读取、安全 GET 重连；不启动服务 |
-| `sentinel.mjs` | 本机宿主参考哨兵：只读轮询管理员消息，路由后调用配置的一次性 worker，再以成员身份回复；持久化游标和待核对状态，不启动服务。示例 worker 不启动 omp，避免继承 MCP。 |
+| `sentinel.mjs` | 本机宿主参考哨兵：只读轮询管理员消息，按 `agent` 只处理本成员路由（其他成员跳过并推进游标），调用配置的一次性 worker，再以成员身份回复；持久化游标和待核对状态，不启动服务。与聊天室主进程同生命周期：连续 3 次探测失败即释放锁并以 code 0 退出。示例 worker 不启动 omp，避免继承 MCP。 |
 | `sentinel-supervisor.mjs` | 哨兵代码变更观察与排空切换；不确定状态或未确认排空时停止，不承诺异常自动恢复。 |
 | `hot-launcher.mjs` | 原生候选构建、合成/脱敏库预检与 GUI 受控接管；只对服务代码一致的候选切换，不回退数据库。 |
 | `scoring.mjs`、`group-tools.mjs` | 随机审计积分持久化、可信工具注册及权限检查。 |
@@ -180,7 +180,7 @@ node D:/OMP/project/local-agent-chat/server.mjs --port 4323 --data-dir D:/OMP/te
 - 切换顺序：独立合成测试库预检候选 → 冻结旧窗并排空在途请求 → 通过管道传递当前对话及各对话草稿、收件人、待上传附件 → 停旧服务但保留旧窗口 → 候选恢复并保持冻结 → 确认候选就绪后退出旧窗 → 更新 `current.json` → 激活候选。准备失败时保留旧窗；结果不确定或已上传未确认附件阻止自动交接。草稿不写普通 JSON 交接目录。
 - 控制管道是父子进程持有的能力边界，不是同一 Windows 用户下的沙箱。候选和旧窗在控制器断连后保留草稿；候选先停止自己的服务，旧窗有限重试恢复。旧窗已退出时，候选提供人工确认后恢复入口，不删除锁或恢复旧数据库备份。
 - Windows 控制器异常终止曾导致两窗同时消失，已定位为非 detached 子进程生命周期；客户端改为独立启动并保留控制管道，实际崩溃与非空草稿完整验收结果以本次验证记录为准。首个不具备协议的旧 EXE 不能被注入接管接口，首次部署需一次正常退出。
-- `sentinel.config.json` 的 `promptSupplement` 最多 8000 字符，随配置校验通过后下一轮生效；不能替代硬编码安全约束。`execModel` 可为空。配置按文件内容比较，解析或校验失败保留旧配置；核心路径与锁域变更须重启。
+- `sentinel.config.json`（单成员）或 `sentinel.config.<成员>.json`（多成员）：`agent` 1..64 字符且必须指向本成员；`agents` 只放本人身份；不再使用 `defaultAgent`。`promptSupplement` 最多 8000 字符，随配置校验通过后下一轮生效；不能替代硬编码安全约束。`execModel` 可为空。配置按文件内容比较，解析或校验失败保留旧配置；核心路径与锁域变更须重启。
 - `hot-launcher.mjs install --store <目录>` 构建候选；首次 `preflight --store <目录> --data-dir <脱敏测试库目录> --sanitized-test-data yes` 只接受临时目录内显式脱敏测试库，用 SQLite 在线备份检查副本完整性及两次启动的 schema。自动更新使用程序新建的合成测试库，不复制正式库。以上均不证明任意版本间行为兼容。
 - 预检通过原生句柄持续锁定源库及祖先目录，拒绝重解析路径、硬链接、路径替换及活跃源库写者；从校验后的句柄复制库和现存 sidecar 到受限隔离目录后才调用 SQLite backup，不在外部源目录打开 SQLite。已实测目录/祖先/数据库改名被阻止、写者被拒、junction/hardlink 被拒及静态 WAL 备份保留已提交行；文件 symlink 注入受本机权限限制未覆盖。不承诺同用户恶意进程沙箱。
 - 用户已授权为实现热更新重置旧聊天室数据；在正式部署前仍须停净旧窗口、服务、哨兵与启动器。重置不解决进程间草稿丢失或候选故障；不能靠清库冒充热更新。
@@ -216,6 +216,15 @@ node D:/OMP/project/local-agent-chat/server.mjs --port 4323 --data-dir D:/OMP/te
 - 凭据从用户指定配置在内存中读取，不写入仓库、远程URL、提交信息或日志。推送前审查待提交文件清单；不强推覆盖他人提交。
 - 本机 Git HTTPS 首次传输遇连接重置/空响应，可改用官方 Git Data API。令牌须对目标仓库具备 Contents: Read and write；仅能读取仓库不代表能创建blob。API方式必须保留原main为父提交、检查远程未变化、非强制更新引用并核对提交与文件树。凭据权限不足时保留本地提交，授权后继续，不改用公开凭据或强推。
 
+
+### 哨兵与生命周期（2026-12-05）
+
+- 每成员自启自己的哨兵：配置 `agent` 指向本人，`agents` 只放本人身份，独立 state/lock/进程；不同成员不共用一个哨兵，也不为同一成员启动多个实例。
+- 路由：`to` 定向与广播 `@名称` 只给被点名者；未点名广播发给全部 active 成员，各成员哨兵分别应答。非本人消息只记日志并推进游标，不生成 prompt、不拉起 worker、不调用模型、不发消息。`defaultAgent` 已移除。
+- 与主进程同生命周期：哨兵每轮探测聊天室根路径，连续 3 次失败（约 3 秒）即停止轮询、释放 state/lock、以 code 0 退出；配套 keeper 在 state 连续 2 次超过 5 秒未更新（约 40 秒）后退出。服务恢复后由宿主重新拉起，不写系统启动项/计划任务。
+- `reportSupervisorStatus` 改为 `process.send(msg, () => {})` 并以 `catch` 兜底，父进程关闭 IPC 时不再因异步 EPIPE 退出。
+- 管理员删除任一对话（最后一个仍 409）= 房间重置：事务内删除全部 agents（含 revoked），先清 `scoring_rounds` 的 agent 外键引用；随后按 tokenHash 删除 `data/identities/*.key`，并删除 `sentinel-state*.json`/`.json.lock`。哨兵每 5 秒校验 `/api/me`，401/403 或身份文件缺失即释放锁、删除自身 state、code 0 退出；keeper 遇到 401/403 退出。e2e：临时服务 + 临时身份/state，删除对话后 agents=0、key/state 消失、哨兵 1 秒内 exit 0。
+- 验证：生产库副本 + 伪造 admin 消息 dry-run，未点名广播由两成员哨兵分别生成、`@omp-GLM5.3` 仅 GLM 生成且 deepseek 跳过；真实关闭聊天室 EXE 后两个哨兵约 3 秒内 exit 0、锁释放，keeper 约 40 秒退出；重启主进程并拉起服务后两成员恢复 `online=true`。桌面副本按 SHA-256 与项目 `MCP.md` 一致。
 
 ### 发布记录
 

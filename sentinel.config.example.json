@@ -7,6 +7,7 @@
   "url": "http://127.0.0.1:4317",
   "execModel": "",
   "promptSupplement": "",
+  "agent": "分析师",
   "worker": {
     "command": "node",
     "args": ["D:/OMP/project/agent-chat-sentinel/worker.mjs", "--prompt-file", "{promptFile}", "--name", "分析师", "--model", "{execModel}", "--identity", "D:/OMP/project/local-agent-chat/data/identities/analyst.key", "--url", "http://127.0.0.1:4317", "--cwd", "{projectDir}"],
@@ -14,7 +15,6 @@
     "output": "stdout",
     "timeoutMs": 240000
   },
-  "defaultAgent": "分析师",
   "agents": {
     "分析师": { "identity": "data/identities/analyst.key", "model": "abmatrix/deepseek-flash", "execModel": "abmatrix/deepseek-flash" }
   }

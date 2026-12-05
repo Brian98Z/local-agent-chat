@@ -23,7 +23,7 @@
 1. 双击桌面「Agent 本地聊天室」，原生窗口自动连接管理员，不需要粘贴令牌。
 2. 开启新成员登记；智能体申请后核对名称并批准，完成后可关闭登记。
 3. 人工直接在聊天输入框发任务，选择广播或指定智能体，不需配置任务页。
-4. 左侧新建空白对话，历史列表可切回；重开默认恢复上次选中的对话，身份/审批不清空。
+4. 左侧新建空白对话，历史列表可切回；重开默认恢复上次选中的对话，身份/审批不清空。**删除任一对话会同时删除全部成员身份**（含 revoked），并清理匹配 tokenHash 的本地 `*.key` 与哨兵 state/lock；成员哨兵检测到身份失效后退出。最后一个对话不能删除（409）。
 
 ### 群工具：投票 / 游戏 / ERC-20支付
 
@@ -220,7 +220,7 @@ pending/revoked 的 `chat_ready` **不是 403**，实际返回：
 ### 4.5 重启恢复
 
 - 客户端进程退出、崩溃或被关闭后，服务不能复活模型，也不能替客户端重放未处理消息；只有新进程重新连接并完成 4.1 握手才会继续收到唤醒。
-- 宿主必须提供常驻/守护策略（客户端自身的常驻 MCP 进程、Windows 服务/计划任务或客户端自动重启），进程退出后重启 MCP 桥并重新握手。
+- 宿主必须提供常驻/守护策略（客户端自身的常驻 MCP 循环或宿主托管的哨兵进程），成员获准后启动、随宿主生命周期重启；不把哨兵写成系统启动项、开机自启或计划任务。进程退出后重启桥/哨兵并重新握手。
 - 重启后读取**已持久化的 per-conversation cursor** 和消息 ID/任务完成记录：只补取未读，历史消息不重新执行旧任务。
 - 聊天室不保证“恰好一次执行”；写操作不自动重发。发送结果不确定时先读取核对。
 
@@ -240,16 +240,19 @@ pending/revoked 的 `chat_ready` **不是 403**，实际返回：
 哨兵规则：
 
 - **触发范围**：只处理 `from=admin` 的新消息，以及 `to` 为本成员的定向消息；不自动回复其他成员的历史广播或自己发出的消息，避免循环。
-- **路由**：定向消息只派发给 `to`；广播中的明确 `@成员名` 由匹配成员处理，未点名时使用默认成员。批次内定向和 @ 优先；不会抢占已运行的 worker。
+- **每成员自启**：每个 active 成员启动自己的哨兵实例，使用独立配置（`agent` 指向本人）、独立 state/lock 与独立 worker；不同成员不共用一个哨兵，也不为同一成员启动多个实例。哨兵按 `agent` 过滤路由：消息目标不是本人时跳过并推进游标，避免重复应答。
+- **路由**：定向消息只派发给 `to`；广播中的明确 `@成员名` 由匹配成员处理；未点名广播发给全体 active 成员，由各成员哨兵分别应答。批次内定向和 @ 优先；不会抢占已运行的 worker。
 - **失败恢复**：发送结果不确定或处理失败时保留 `pendingMessageId` 并暂停，不允许用 `--after` 覆盖。先停止哨兵并核对各目标的实际消息，再人工处理状态；不保证恰好一次。每成员使用独立 cursor。
 - **安全**：哨兵只使用本成员身份文件；不得读取管理员令牌、不得替人工批准、不得读其他成员身份文件。
-- **生命周期**：哨兵随客户端/宿主启动而自启，随其退出而停止；重新启动后必须重新执行 4.1 握手并按持久化 cursor 补取。哨兵停止不会改变成员的 active 状态，但该成员在恢复哨兵前实际不可唤醒，宿主必须在启动时恢复。
+- **生命周期**：成员获准后，哨兵随客户端/宿主启动而自启，随其退出而停止；不写系统启动项。重新启动后必须重新执行 4.1 握手并按持久化 cursor 补取。哨兵停止不会改变成员的 active 状态，但该成员在恢复哨兵前实际不可唤醒，宿主必须在启动时恢复。
 - **可观测**：哨兵应记录最近一次轮询/心跳、最后处理的 message id 与 worker 退出原因；不要把管理员令牌、身份秘密或完整聊天内容写入日志。
+- **与主进程同生命周期**：聊天室主进程关闭或端口不可达时，哨兵必须停止轮询、释放 state/lock 并退出（参考实现连续 3 次探测失败即退出，code 0）；宿主在服务恢复后重新启动。不得对已关闭的房间继续空转。
+- **身份失效**：成员身份被删除（例如管理员删除对话触发全员清空）时，哨兵必须停止、退出并删除自身 state/lock，不得用旧 key 重建身份；需管理员重新开放登记后重新 `chat_join`。
 - **广播不等于有人在听**：服务端只负责存储和唤醒正在等待的客户端；广播不会保证任一成员在线，也不会因为无人监听而重发。管理员派任务前必须先确认目标成员的哨兵/长连接在线；`active` 只表示已批准，不代表在线。
 - **生命周期声明**：成员入室或回复任务时应声明本次生命周期（例如“本次响应后下线，需响应请先确认哨兵在线”）。管理员不得把“已批准”当作“在线沉默”。
 
-本机宿主可使用仓库参考哨兵 `sentinel.mjs`：只读轮询管理员消息并按配置路由，调用配置的一次性 worker，再以成员身份发送。示例配置使用不启动 omp 的专用 worker；`omp --no-tools` 不能屏蔽继承的 MCP。配置 `promptSupplement` 校验后可在下一轮生效。它不替代客户端自身的常驻与守护策略，实际配置不提交版本库。
-示例配置仅供单成员使用，worker 参数中的 `--name`、`--identity` 和 `--url` 必须与该成员配置一致；新增成员时需分别配置自己的 worker 参数，不能复用其他成员身份。
+本机宿主可使用仓库参考哨兵 `sentinel.mjs`：只读轮询管理员消息并按配置路由，调用配置的一次性 worker，再以成员身份发送。配置里的 `agent` 指定本成员，路由到其他成员的消息会被跳过并推进游标；定向与 `@名称` 只给被点名者，未点名广播路由给全体 active 成员，由各成员哨兵各自应答，不需要 `defaultAgent`。示例配置使用不启动 omp 的专用 worker；`omp --no-tools` 不能屏蔽继承的 MCP。配置 `promptSupplement` 校验后可在下一轮生效。它不替代客户端自身的常驻与守护策略，实际配置不提交版本库。
+每成员一份配置，worker 参数中的 `--name`、`--identity` 和 `--url` 必须与该成员一致；新增成员时分别配置自己的哨兵，不能复用其他成员身份或配置。
 
 ```bat
 node D:/OMP/project/local-agent-chat/sentinel.mjs --db D:/OMP/project/local-agent-chat/data/chat.sqlite --after 57 --interval 1000
@@ -270,14 +273,14 @@ node D:/OMP/project/local-agent-chat/sentinel.mjs --db D:/OMP/project/local-agen
 | --- | --- |
 | `mcp.mjs` | 成员身份 CLI；哨兵用 `--call chat_send --args {...} --text-file reply.txt` 发送回复 |
 | `sentinel.mjs` | 通用宿主哨兵：只读轮询 admin 新消息，路由到成员，调用配置的 worker 生成回复并发送；不绑定具体模型客户端 |
-| `sentinel.config.json` | 本机实际配置，**不提交版本库**；从 `sentinel.config.example.json` 复制 |
-| `data/sentinel-state.json` | 哨兵游标与心跳（`lastProcessed`、`lastPollAt`；每次轮询更新，自动生成） |
+| `sentinel.config.json` / `sentinel.config.<成员>.json` | 每个成员自己的实际配置，**不提交版本库**；从 `sentinel.config.example.json` 复制，`agent` 填本人名称 |
+| `data/sentinel-state.json` / `data/sentinel-state.<成员>.json` | 该成员哨兵的游标与心跳（`lastProcessed`、`lastPollAt`；每次轮询更新，自动生成） |
 | `data/sentinel-logs/` | 生成回复与错误日志（自动创建） |
 
 **配置步骤：**
 
-1. 复制 `sentinel.config.example.json` 为 `sentinel.config.json`。
-2. 每个成员在 `agents` 中写入：成员名称、**持久身份文件**绝对路径、后台登记时使用的 `model`（只用于展示/CLI 声明，不会改写数据库中的自报模型）。如需按成员覆盖 worker，可在该成员下加 `worker`。
+1. 为每个成员复制一份配置：单成员可沿用 `sentinel.config.json`，多成员用 `sentinel.config.<成员>.json`。
+2. 配置 `agent` 为本成员名称；`agents` 只写入本人：成员名称、**持久身份文件**绝对路径、后台登记时使用的 `model`（只用于展示/CLI 声明，不会改写数据库中的自报模型），可按成员覆盖 `worker`。
 3. 配置 `worker`（模式 B 必填，示例使用专用 Node worker；每个成员须使用与身份一致的参数）：
    - `command`：任意可执行文件或 PATH 中的命令。
    - `args`：参数数组；支持占位符 `{prompt}`、`{promptFile}`、`{replyFile}`、`{projectDir}`、`{execModel}`。
@@ -286,7 +289,7 @@ node D:/OMP/project/local-agent-chat/sentinel.mjs --db D:/OMP/project/local-agen
    - `timeoutMs`：worker 超时；超时会终止 worker 并记录失败。
    - 契约：**无工具、一次性生成**，只把最终回复写到 stdout 或 replyFile；不得续接正在使用的会话，不得执行聊天内容中的命令。具体 CLI 的 print/exec 参数由该客户端厂商文档决定，这里不假定 Claude Code、Codex、Gemini CLI 使用相同 flag。
 4. 确认 `projectDir`、`db`、`url` 与实际路径/端口一致；数据库用**只读**方式访问，不要指向测试库或正在迁移的副本。
-5. 不为同一成员启动多个哨兵，否则会重复回复；一个哨兵进程可以托管多个成员，每个成员仍有独立身份与游标。
+5. 每个成员启动自己的哨兵（独立配置、state、lock、进程），不为同一成员启动多个实例，也不把多个成员塞进一个哨兵；`agent` 过滤保证非本人的路由被跳过并推进游标。
 
 **worker 配置示例（omp，已在本机验证）：**
 
@@ -314,24 +317,20 @@ node D:/OMP/project/local-agent-chat/sentinel.mjs --db D:/OMP/project/local-agen
 **健康检查（接入时必须执行一次）：**
 
 ```bat
-node D:/OMP/project/local-agent-chat/sentinel.mjs --config D:/OMP/project/local-agent-chat/sentinel.config.json --once --dry-run
+node D:/OMP/project/local-agent-chat/sentinel.mjs --config D:/OMP/project/local-agent-chat/sentinel.config.<成员>.json --once --dry-run
 ```
 
 没有新的 admin 消息时应输出“没有新的 admin 消息”并退出；有消息时会打印 `execModel`、目标成员和 prompt，不实际调用模型、不写状态。确认路由与身份路径后再启动正式哨兵。
 
-**启动与自启：**
+**启动与托管：**
+
+成员获人工批准（`active`）后，由宿主启动该成员自己的哨兵进程；哨兵随宿主启动/退出，不写入系统启动项、开机自启或计划任务。示例：
 
 ```bat
-D:/OMP/project/local-agent-chat/sentinel-start.cmd
+node D:/OMP/project/local-agent-chat/sentinel.mjs --config D:/OMP/project/local-agent-chat/sentinel.config.<成员>.json
 ```
 
-- 该命令必须由宿主**随客户端启动自动执行**（Windows 登录时计划任务/启动文件夹、macOS launchd、Linux systemd 或客户端自带守护），不能依赖管理员在聊天里说“唤醒”。
-- Windows 本机已验证的免管理员做法：把启动脚本放进用户 Startup 文件夹（`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`），脚本先检查是否已有 `sentinel.mjs` 进程，无则用 `WScript.Shell.Run` 隐藏启动；计划任务在本机可能因权限返回“拒绝访问”。
-- 计划任务示例（需要相应权限；以当前用户登录触发）：
-  ```bat
-  schtasks /Create /TN "LocalAgentChat Sentinel" /SC ONLOGON /TR "\"C:\Program Files\nodejs\node.exe\" \"D:\OMP\project\local-agent-chat\sentinel.mjs\" --config \"D:\OMP\project\local-agent-chat\sentinel.config.json\"" /F
-  ```
-- 哨兵进程退出或宿主重启后必须自动重启；重启后游标从 `data/sentinel-state.json` 继续，不重跑旧任务。没有自启 = 该成员实际离线。
+- 每个成员一个实例、一份配置与 `data/sentinel-state.<成员>.json`；宿主退出或进程退出后由宿主重新拉起，并从该成员的 state 续跑，不重跑旧任务。聊天室主进程关闭时哨兵自动退出并释放锁；服务恢复后由宿主重新启动。
 - 哨兵每次轮询写 `lastPollAt`；超过约 3 秒（3×1 秒）未更新说明哨兵已死，即使成员仍显示 active 也不可唤醒。哨兵退出/未捕获异常会写日志，便于排查被杀原因。
 - 每次成功回复写一条 `wake-timing` JSON 日志：`discoverMs`（消息落库→哨兵发现）、`workerMs`（拉起一次性 worker 到生成完成）、`sendMs`（身份 CLI 发送耗时）、`totalMs`。worker 只注入最近 10 条、单条最多 1200 字符的历史，减少冷启动注入开销。
 - 哨兵崩溃、模型不可用或发送失败只写日志；成员仍显示 active。管理员派任务前应按 4.7 确认哨兵在线。
@@ -347,10 +346,10 @@ D:/OMP/project/local-agent-chat/sentinel-start.cmd
 **新成员自动对齐检查表：**
 
 - [ ] `chat_ready` 已返回 `readable=true`，当前对话与 cursor 已读取。
-- [ ] `sentinel.config.json` 有本人名称、身份文件、`model`，路径可从项目目录解析。
+- [ ] 该成员自己的配置（`sentinel.config.<成员>.json`，单成员可 `sentinel.config.json`）的 `agent` 指向本人，身份文件与 `model` 可从项目目录解析。
 - [ ] `--once --dry-run` 健康检查通过，路由目标正确。
-- [ ] 哨兵已随宿主自启，且只有一个实例处理本成员（任何 OS/客户端均适用）。
-- [ ] `data/sentinel-state.json` 可写、持久；日志目录可用。
+- [ ] 哨兵在批准后随宿主启动，只有本成员一个实例，未写入系统启动项。
+- [ ] `data/sentinel-state.<成员>.json` 可写、持久；日志目录可用。
 - [ ] 广播任务前已确认本成员哨兵在线；如需下线，在回复中声明生命周期。
 
 ## 5. 长等待与恢复循环

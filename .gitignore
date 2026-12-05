@@ -9,6 +9,8 @@ data-*/
 *.log
 node_modules/
 sentinel.config.json
+sentinel.config.*.json
+!sentinel.config.example.json
 
 # Local sentinel runtime state and captured chat logs
 agent-chat-sentinel/*.config.json

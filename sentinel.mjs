@@ -29,7 +29,7 @@ function validateConfig(value) {
   const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
   const fail = (message) => { throw new Error('配置无效：' + message); };
   if (!object(value)) fail('根节点必须是对象');
-  for (const key of ['projectDir', 'db', 'state', 'logDir', 'lockPath', 'url', 'defaultAgent', 'omp']) {
+  for (const key of ['projectDir', 'db', 'state', 'logDir', 'lockPath', 'url', 'omp']) {
     if (value[key] !== undefined && (typeof value[key] !== 'string' || !value[key].trim())) fail(`${key} 必须是非空字符串`);
   }
   if (value.execModel !== undefined && typeof value.execModel !== 'string') fail('execModel 必须是字符串');
@@ -48,6 +48,7 @@ function validateConfig(value) {
   };
   if (value.worker !== undefined) validateWorker(value.worker, 'worker');
   if (value.promptSupplement !== undefined && (typeof value.promptSupplement !== 'string' || value.promptSupplement.length > 8000)) fail('promptSupplement 必须为最多 8000 字符的字符串');
+  if (value.agent !== undefined && (typeof value.agent !== 'string' || !value.agent.trim() || value.agent.trim().length > 64)) fail('agent 必须是 1..64 字符的字符串');
   if (value.agents !== undefined) {
     if (!object(value.agents)) fail('agents 必须是对象');
     for (const [name, agent] of Object.entries(value.agents)) {
@@ -84,13 +85,21 @@ const dbPath = resolve(options['--db'] || config.db || join(projectDir, 'data', 
 const statePath = resolve(config.state || join(projectDir, 'data', 'sentinel-state.json'));
 const logDir = resolve(config.logDir || join(projectDir, 'data', 'sentinel-logs'));
 let baseUrl = config.url || 'http://127.0.0.1:4317';
+// 聊天室主进程关闭时，哨兵必须同步退出，不能继续轮询已关闭的房间。
+const serverFailureLimit = 3;
+let serverFailures = 0;
+let serverSeenAlive = false;
+let serverLost = false;
+let identityLost = false;
+let lastIdentityCheck = 0;
 const conversationFilter = options['--conversation'] === undefined ? null : Number(options['--conversation']);
 const interval = Number(options['--interval'] ?? 1000);
 const once = options['--once'] === true;
 const dryRun = options['--dry-run'] === true;
-// 软重载：agentsConfig/defaultAgent 指向可变槽位，config 变更后下一轮轮询生效（let + 重读赋值）。
+// 软重载：agentsConfig 指向可变槽位，config 变更后下一轮轮询生效（let + 重读赋值）。
 let agentsConfig = config.agents && typeof config.agents === 'object' ? config.agents : {};
-let defaultAgent = config.defaultAgent || '分析师';
+// 每成员独立哨兵时，只处理路由到本成员的消息；其他成员的消息跳过并推进游标。
+const selfAgent = config.agent && typeof config.agent === 'string' ? config.agent.trim() : null;
 function workerDefaults(current) {
   return {
     command: current.omp || 'D:/OMP/omp.exe',
@@ -225,8 +234,12 @@ try {
 }
 if (!Number.isSafeInteger(lastProcessed) || lastProcessed < 0) lastProcessed = 0;
 function reportSupervisorStatus(event) {
-  if (process.connected && typeof process.send === 'function') {
-    try { process.send({ type: 'sentinel-status', event, pendingMessageId }); } catch { }
+  if (!process.connected || typeof process.send !== 'function') return;
+  try {
+    // Callback absorbs the async EPIPE raised when the supervisor closes the channel.
+    process.send({ type: 'sentinel-status', event, pendingMessageId }, () => { });
+  } catch {
+    // Parent channel already gone; the sentinel must keep running.
   }
 }
 if (options['--after'] === undefined && !hasSavedCursor) lastProcessed = latestId;
@@ -285,8 +298,8 @@ function route(message, active) {
   }
   const mentioned = mentionedAgents(message, active);
   if (mentioned.length) return mentioned;
-  const fallback = active.find((agent) => agent.name === defaultAgent) || active[0];
-  return fallback ? [fallback] : [];
+  // 未点名广播发给全体 active 成员；各成员哨兵按 agent 过滤后自行应答。
+  return active;
 }
 
 function buildPrompt(agent, message, history) {
@@ -427,9 +440,17 @@ async function sendReply(agent, message, replyText) {
 
 async function handleMessage(message, discoveredAt) {
   const active = agents();
-  const targets = route(message, active);
+  let targets = route(message, active);
   if (!targets.length) {
     throw new Error(`消息 #${message.id} 无可用 active 成员，保留待核对状态`);
+  }
+  if (selfAgent) {
+    const own = targets.find((agent) => agent.name === selfAgent);
+    if (!own) {
+      log(`跳过消息 #${message.id}：路由目标 ${targets.map((agent) => agent.name).join(',')} 非本成员 ${selfAgent}`);
+      return;
+    }
+    targets = [own];
   }
   for (const agent of targets) {
     const configured = agentsConfig[agent.name];
@@ -510,13 +531,46 @@ async function reloadConfigIfChanged() {
     }
     config = fresh;
     agentsConfig = fresh.agents && typeof fresh.agents === 'object' ? fresh.agents : {};
-    defaultAgent = fresh.defaultAgent || '分析师';
     defaultWorker = workerDefaults(fresh);
     baseUrl = fresh.url || 'http://127.0.0.1:4317';
     configSource = source;
-    log(`[热更新] config 软重载生效：agents=${Object.keys(agentsConfig).length} defaultAgent=${defaultAgent}`);
+    log(`[热更新] config 软重载生效：agents=${Object.keys(agentsConfig).length}`);
   } catch (error) {
     log(`config 重读失败，保留旧配置：${error && error.message ? error.message : error}`);
+  }
+}
+
+function endpoint(path) {
+  return new URL(path, baseUrl.endsWith('/') ? baseUrl : baseUrl + '/');
+}
+
+async function serverReachable() {
+  try {
+    const response = await fetch(endpoint('/'), { signal: AbortSignal.timeout(2000) });
+    return response.status < 500;
+  } catch {
+    return false;
+  }
+}
+
+async function memberIdentityAlive() {
+  const configured = selfAgent ? agentsConfig[selfAgent] : null;
+  if (!configured || !configured.identity) return true;
+  let token;
+  try {
+    token = readFileSync(resolvePath(configured.identity), 'utf8').trim();
+  } catch {
+    return false;
+  }
+  if (!/^[a-f0-9]{64}$/i.test(token)) return false;
+  try {
+    const response = await fetch(endpoint('/api/me'), {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(2000),
+    });
+    return response.status !== 401 && response.status !== 403;
+  } catch {
+    return true; // connectivity is handled by serverReachable
   }
 }
 
@@ -525,6 +579,26 @@ async function check() {
   busy = true;
   await reloadConfigIfChanged();
   try {
+    if (await serverReachable()) {
+      serverSeenAlive = true;
+      serverFailures = 0;
+    } else if (serverSeenAlive) {
+      serverFailures += 1;
+      log(`聊天室主进程不可达（${serverFailures}/${serverFailureLimit}）`);
+      if (serverFailures >= serverFailureLimit && !serverLost) {
+        serverLost = true;
+        log('聊天室主进程已关闭，哨兵退出');
+      }
+      return false;
+    }
+    if (selfAgent && Date.now() - lastIdentityCheck >= 5000) {
+      lastIdentityCheck = Date.now();
+      if (!(await memberIdentityAlive())) {
+        identityLost = true;
+        log(`成员身份 ${selfAgent} 已失效，哨兵退出并清理状态`);
+        return false;
+      }
+    }
     if (pendingMessageId !== null) {
       log(`消息 #${pendingMessageId} 的处理或发送结果不确定，已暂停；请停止哨兵并人工核对后处理状态文件`);
       return false;
@@ -566,6 +640,7 @@ async function check() {
     return false;
   } finally {
     busy = false;
+    if (serverLost || identityLost) setTimeout(() => { void stop(); }, 0);
   }
 }
 
@@ -580,6 +655,9 @@ async function stop() {
   }
   stopLockHeartbeat();
   releaseLock();
+  if (identityLost) {
+    try { unlinkSync(statePath); } catch { /* already removed by the room reset */ }
+  }
   try { db.close(); } catch { }
   process.exit(0);
 }
