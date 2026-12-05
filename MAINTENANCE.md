@@ -223,7 +223,7 @@ node D:/OMP/project/local-agent-chat/server.mjs --port 4323 --data-dir D:/OMP/te
 - 路由：`to` 定向与广播 `@名称` 只给被点名者；未点名广播发给全部 active 成员，各成员哨兵分别应答。非本人消息只记日志并推进游标，不生成 prompt、不拉起 worker、不调用模型、不发消息。`defaultAgent` 已移除。
 - 与主进程同生命周期：哨兵每轮探测聊天室根路径，连续 3 次失败（约 3 秒）即停止轮询、释放 state/lock、以 code 0 退出；配套 keeper 在 state 连续 2 次超过 5 秒未更新（约 40 秒）后退出。服务恢复后由宿主重新拉起，不写系统启动项/计划任务。
 - `reportSupervisorStatus` 改为 `process.send(msg, () => {})` 并以 `catch` 兜底，父进程关闭 IPC 时不再因异步 EPIPE 退出。
-- 管理员删除任一对话（最后一个仍 409）= 房间重置：事务内删除全部 agents（含 revoked），先清 `scoring_rounds` 的 agent 外键引用；随后按 tokenHash 删除 `data/identities/*.key`，并删除 `sentinel-state*.json`/`.json.lock`。哨兵每 5 秒校验 `/api/me`，401/403 或身份文件缺失即释放锁、删除自身 state、code 0 退出；keeper 遇到 401/403 退出。e2e：临时服务 + 临时身份/state，删除对话后 agents=0、key/state 消失、哨兵 1 秒内 exit 0。
+- 管理员删除任一对话（最后一个仍 409）只清除该对话的参与者身份：参与者 = 该对话消息 `from`/`to`、任务 `owner`/`createdBy`、评分 `selectedAgentId` 中出现的 agents。先清这些 agents 的 `scoring_rounds` 外键、把其他对话中其任务 owner 置空并回到 open，再删除 agents；按 tokenHash 删除对应 `data/identities/*.key`，并删除 `sentinel-state.<名称>.json`/`.lock`；未参与该对话的成员保留。哨兵每 5 秒校验 `/api/me`，401/403 或身份文件缺失即释放锁、删除自身 state、code 0 退出；keeper 遇到 401/403 退出。测试覆盖参与者清除与静默成员保留；e2e 删除后参与者 key/state 消失、哨兵退出。
 - 验证：生产库副本 + 伪造 admin 消息 dry-run，未点名广播由两成员哨兵分别生成、`@omp-GLM5.3` 仅 GLM 生成且 deepseek 跳过；真实关闭聊天室 EXE 后两个哨兵约 3 秒内 exit 0、锁释放，keeper 约 40 秒退出；重启主进程并拉起服务后两成员恢复 `online=true`。桌面副本按 SHA-256 与项目 `MCP.md` 一致。
 
 ### 发布记录

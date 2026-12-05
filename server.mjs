@@ -58,8 +58,8 @@ function tokenHash(token) {
   return createHash('sha256').update(token.toLowerCase()).digest('hex');
 }
 
-// Delete identity key files and sentinel cursor/lock files belonging to purged agents.
-function purgeAgentFiles(tokenHashes) {
+// Delete local secrets for the purged agents: matching key files and their per-member sentinel state.
+function purgeAgentFiles(tokenHashes, agentNames) {
   const hashes = new Set(tokenHashes);
   try {
     const identitiesDir = join(config.dataDir, 'identities');
@@ -72,13 +72,12 @@ function purgeAgentFiles(tokenHashes) {
       } catch { /* unreadable or already removed */ }
     }
   } catch { /* no identities directory */ }
-  try {
-    for (const name of readdirSync(config.dataDir)) {
-      if (!name.startsWith('sentinel-state')) continue;
-      if (!name.endsWith('.json') && !name.endsWith('.json.lock')) continue;
-      try { unlinkSync(join(config.dataDir, name)); } catch { /* lock still held */ }
+  for (const name of agentNames) {
+    if (typeof name !== 'string' || !name || /[\\/]/.test(name) || name === '.' || name === '..') continue;
+    for (const suffix of ['.json', '.json.lock']) {
+      try { unlinkSync(join(config.dataDir, `sentinel-state.${name}${suffix}`)); } catch { /* not present or still held */ }
     }
-  } catch { /* data directory unreadable */ }
+  }
 }
 
 function fail(status, message) {
@@ -1040,20 +1039,34 @@ function start(config) {
           nextActive = sql('SELECT id FROM conversations WHERE id != ? ORDER BY id DESC LIMIT 1').get(id).id;
           sql('UPDATE conversation_state SET activeConversationId = ? WHERE id = 1').run(nextActive);
         }
+        const participants = sql(`
+          SELECT id, name, tokenHash FROM agents WHERE id IN (
+            SELECT "from" FROM messages WHERE conversationId = ? AND "from" IS NOT NULL
+            UNION SELECT "to" FROM messages WHERE conversationId = ? AND "to" IS NOT NULL
+            UNION SELECT owner FROM tasks WHERE conversationId = ? AND owner IS NOT NULL
+            UNION SELECT createdBy FROM tasks WHERE conversationId = ? AND createdBy IS NOT NULL
+            UNION SELECT selectedAgentId FROM scoring_rounds WHERE conversationId = ? AND selectedAgentId IS NOT NULL
+          )
+        `).all(id, id, id, id, id);
         sql('DELETE FROM messages WHERE conversationId = ?').run(id);
         sql('DELETE FROM tasks WHERE conversationId = ?').run(id);
         scoring.deleteConversation(id);
-        // Deleting a conversation is a room reset: revoke every identity and remove its local secrets.
-        const tokenHashes = sql('SELECT tokenHash FROM agents').all().map(row => row.tokenHash);
-        sql('DELETE FROM scoring_rounds WHERE selectedAgentId IN (SELECT id FROM agents)').run();
-        sql('DELETE FROM agents').run();
-        audit('admin', 'agents.purge', 'all', now);
+        // Deleting a conversation removes only its participating identities and their local secrets.
+        if (participants.length) {
+          const marks = participants.map(() => '?').join(',');
+          const ids = participants.map(row => row.id);
+          sql(`UPDATE tasks SET owner = NULL, status = CASE WHEN status = 'claimed' THEN 'open' ELSE status END WHERE owner IN (${marks})`).run(...ids);
+          sql(`DELETE FROM scoring_rounds WHERE selectedAgentId IN (${marks})`).run(...ids);
+          sql(`DELETE FROM agents WHERE id IN (${marks})`).run(...ids);
+          audit('admin', 'agents.purge', 'conversation:' + id, now);
+        }
         sql('DELETE FROM conversations WHERE id = ?').run(id);
         audit('admin', 'conversation.delete', id, now);
-        return { deletedId: id, activeConversationId: nextActive, tokenHashes };
+        return { deletedId: id, activeConversationId: nextActive, tokenHashes: participants.map(row => row.tokenHash), agentNames: participants.map(row => row.name) };
       });
-      purgeAgentFiles(result.tokenHashes);
+      purgeAgentFiles(result.tokenHashes, result.agentNames);
       delete result.tokenHashes;
+      delete result.agentNames;
       invalidateRoster();
       activeConversationIdValue = result.activeConversationId;
       conversationsCache.clear();
