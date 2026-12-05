@@ -54,6 +54,32 @@ function options(argv) {
   return result;
 }
 
+// One-time migration for databases created before conversation_members existed.
+// Each non-revoked identity gets exactly one temporary permit: the conversation of its
+// latest participation, or the active conversation when it never participated.
+function backfillConversationMembers(db) {
+  const now = new Date().toISOString();
+  const active = db.prepare('SELECT activeConversationId FROM conversation_state WHERE id = 1').get().activeConversationId;
+  const latestMessage = db.prepare('SELECT conversationId FROM messages WHERE "from" = ? OR "to" = ? ORDER BY id DESC LIMIT 1');
+  const latestTask = db.prepare('SELECT conversationId FROM tasks WHERE owner = ? OR createdBy = ? ORDER BY updatedAt DESC, id DESC LIMIT 1');
+  const latestScoring = db.prepare('SELECT conversationId FROM scoring_rounds WHERE selectedAgentId = ? ORDER BY selectedAt DESC, id DESC LIMIT 1');
+  const insert = db.prepare('INSERT OR IGNORE INTO conversation_members (conversationId, agentId, joinedAt) VALUES (?, ?, ?)');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const agent of db.prepare("SELECT id FROM agents WHERE status != 'revoked'").all()) {
+      const row = latestMessage.get(agent.id, agent.id)
+        || latestTask.get(agent.id, agent.id)
+        || latestScoring.get(agent.id)
+        || { conversationId: active };
+      insert.run(row.conversationId, agent.id, now);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 function tokenHash(token) {
   return createHash('sha256').update(token.toLowerCase()).digest('hex');
 }
@@ -253,8 +279,10 @@ function start(config) {
   }
 
   let db;
+  let hadConversationMembers = false;
   try {
     db = new DatabaseSync(join(config.dataDir, 'chat.sqlite'));
+    hadConversationMembers = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_members'").get());
     db.exec(`
       PRAGMA foreign_keys = ON;
       PRAGMA journal_mode = WAL;
@@ -280,6 +308,13 @@ function start(config) {
         model TEXT NOT NULL DEFAULT '',
         createdAt TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS conversation_members (
+        conversationId INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        agentId TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        joinedAt TEXT NOT NULL,
+        PRIMARY KEY (conversationId, agentId)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS conversation_members_agent ON conversation_members(agentId);
       CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         "from" TEXT NOT NULL,
@@ -379,6 +414,7 @@ function start(config) {
   }
 
   const scoring = createScoring(db);
+  if (!hadConversationMembers) backfillConversationMembers(db);
   const groupTools = createGroupTools();
   function toolConversation(args, actor, writing) {
     if (stopping) fail(503, 'Server is stopping.');
@@ -882,6 +918,13 @@ function start(config) {
           existing.avatarHash = setAvatar(existing.id, avatarSvg);
           audit(existing.id, 'agent.avatar', existing.id, new Date().toISOString());
         }
+        if (existing.status !== 'revoked') {
+          transaction(() => {
+            const joinedAt = new Date().toISOString();
+            sql('DELETE FROM conversation_members WHERE agentId = ?').run(existing.id);
+            sql('INSERT INTO conversation_members (conversationId, agentId, joinedAt) VALUES (?, ?, ?)').run(activeConversationId(), existing.id, joinedAt);
+          });
+        }
         return send(response, 200, { agent: publicAgent(existing) });
       }
       if (!avatarSvg) fail(400, 'New members must provide an SVG avatar in avatarSvg.');
@@ -892,6 +935,7 @@ function start(config) {
       const id = randomUUID();
       transaction(() => {
         sql("INSERT INTO agents (id,name,nameKey,tokenHash,status,model,createdAt,avatarSvg,avatarHash) VALUES (?,?,?,?,'pending',?,?,?,?)").run(id, name, nameKey, hash, model, now, avatarSvg, avatarHash(avatarSvg));
+        sql('INSERT OR IGNORE INTO conversation_members (conversationId, agentId, joinedAt) VALUES (?, ?, ?)').run(activeConversationId(), id, now);
         audit(id, 'agent.join', id, now);
       });
       invalidateRoster();
@@ -1040,14 +1084,11 @@ function start(config) {
           sql('UPDATE conversation_state SET activeConversationId = ? WHERE id = 1').run(nextActive);
         }
         const participants = sql(`
-          SELECT id, name, tokenHash FROM agents WHERE id IN (
-            SELECT "from" FROM messages WHERE conversationId = ? AND "from" IS NOT NULL
-            UNION SELECT "to" FROM messages WHERE conversationId = ? AND "to" IS NOT NULL
-            UNION SELECT owner FROM tasks WHERE conversationId = ? AND owner IS NOT NULL
-            UNION SELECT createdBy FROM tasks WHERE conversationId = ? AND createdBy IS NOT NULL
-            UNION SELECT selectedAgentId FROM scoring_rounds WHERE conversationId = ? AND selectedAgentId IS NOT NULL
-          )
-        `).all(id, id, id, id, id);
+          SELECT a.id, a.name, a.tokenHash
+          FROM conversation_members cm
+          JOIN agents a ON a.id = cm.agentId
+          WHERE cm.conversationId = ?
+        `).all(id);
         sql('DELETE FROM messages WHERE conversationId = ?').run(id);
         sql('DELETE FROM tasks WHERE conversationId = ?').run(id);
         scoring.deleteConversation(id);
