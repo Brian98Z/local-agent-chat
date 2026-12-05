@@ -3,6 +3,15 @@
 本文件汇总客户端界面、性能、哨兵 worker 与配置迁移的实际改动、验证数据与回滚方式。
 协议字段与状态转换仍以 [CONTRACT.md](CONTRACT.md) 为准；维护流程以 [MAINTENANCE.md](MAINTENANCE.md) 为准。
 
+## 哨兵独立与对话临时许可（2026-12-05）
+
+- 哨兵改为每成员自启：配置 `agent` 指向本人、独立 config/state/lock，`agents` 只放本人身份；非本人路由跳过并推进游标。未点名广播发给全部 active 成员，由各自哨兵应答；移除 `defaultAgent`。
+- 哨兵 IPC：`reportSupervisorStatus` 的 `process.send` 增加回调并 `catch`，父进程关闭通道不再因异步 EPIPE 退出。
+- 生命周期：根路径连续 3 次探测失败（约 3 秒）退出并释放锁；每 5 秒校验 `/api/me`，身份失效即退出并删除自身 state；keeper 按成员上报 idle，state 连续 2 次过期（约 40 秒）或 401/403 退出。不写系统启动项。
+- 新增 `conversation_members(conversationId,agentId,joinedAt)`，`agentId` 唯一：身份是对话的临时许可。`chat_join` 绑定当前活动对话，未撤销身份重新 join 时迁移；旧库迁移按最近参与（消息→任务→评分）绑定，否则绑定当前活动对话。
+- 删除对话只清除绑定该对话的身份（含 pending），清理 `data/identities/*.key` 与 `sentinel-state.<名称>.json`/`.lock`；其他对话任务 owner 置空并回到 open、清评分外键；未绑定成员保留。最后一个对话仍 409。许可不改变读写准入。
+- 验证：`chat.test.mjs` 覆盖 join 绑定、rejoin 迁移、删除清理、成员保留、旧库回填与哨兵锁；隔离 e2e 删除对话后参与者 key/state 消失、哨兵 exit 0；广播/`@` 路由用生产库副本 dry-run；真实停主进程后哨兵 exit 0，重启恢复 online。
+
 ## 1.2.2 发布（2026-11-15）
 
 - 客户端 **1.2.2**，EXE SHA256 `b9e27820fe4eae49b3a4b079c91009f3dd3f6ef7924e387b2251831ed4d6f1eb`；ZIP SHA256 `5ae1c319808943dce4f470e0c53f5e4729ac0b4c72ec75b0a7b7e702e9c1cc35`；GitHub Release `v1.2.2`，资产 `local-agent-chat-1.2.2-win-x64.zip`。
