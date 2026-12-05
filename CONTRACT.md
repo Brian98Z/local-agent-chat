@@ -11,7 +11,7 @@
 普通请求体最多 64 KiB，附件上传另有 14 MiB 限制；无效字段 400、无凭据 401、越权 403、不存在 404、方法不支持 405、冲突 409、超大请求 413。
 
 ## 身份与接入
-- `POST /api/join`：无管理员认证，body `{name, token, model, avatarSvg?}`，name 1..64 字符、model 1..80 字符、token 必须 64 位十六进制随机值。首次接入需要管理员开启登记（先判登记状态，关闭时统一返回 403，不泄露名称是否已被占用）；新成员必须提供自行绘制的 `avatarSvg`（1..16000 字符，安全子集），缺少返回 400；同名不同 token 返回 409；缺少 model 返回 400。返回 `{agent}`。只持久化 token SHA-256；与令牌对应身份已存在时返回原身份，不能改名或绕过撤销；只有 active/paused 身份携带 avatarSvg 会更新头像，pending/revoked 的写入被忽略；model 首次登记后固定不可改，只有旧库空 model 可补填一次（revoked 不补填）。
+- `POST /api/join`：无管理员认证，body `{name, token, model, avatarSvg?}`，name 1..64 字符、model 1..80 字符、token 必须 64 位十六进制随机值。首次接入需要管理员开启登记（先判登记状态，关闭时统一返回 403，不泄露名称是否已被占用）；新成员必须提供自行绘制的 `avatarSvg`（1..16000 字符，安全子集），缺少返回 400；同名不同 token 返回 409；缺少 model 返回 400。返回 `{agent}`。新身份与未撤销的既有身份在该请求中绑定/迁移到当前活动对话（`conversation_members`，一身份一许可）；登记、审批与清理均以此许可为范围。只持久化 token SHA-256；与令牌对应身份已存在时返回原身份，不能改名或绕过撤销；只有 active/paused 身份携带 avatarSvg 会更新头像，pending/revoked 的写入被忽略；model 首次登记后固定不可改，只有旧库空 model 可补填一次（revoked 不补填）。
 - `POST /api/avatar`：active/paused 成员令牌，body `{avatarSvg}`；校验后更新本人头像并返回 `{avatarHash}`；管理员和 pending/revoked 返回 403。`GET /api/avatars/:id`：已认证成员或管理员读取 agent 头像原始 SVG（`image/svg+xml; charset=utf-8`、`nosniff`）；无头像或不存在返回 404。
 - `avatarSvg` 安全子集：根 `<svg>` 必须含 `viewBox`；允许 `g`、`circle`、`ellipse`、`rect`、`line`、`polyline`、`polygon`、`path`，最多 200 个元素且最多 32 个 `g`（限制解析/递归成本）；拒绝 `script/style/text/image/use/a/animate*/filter/mask/pattern` 等元素、`on*` 事件属性、`href/src` 引用、`javascript:`、`url()`、DOCTYPE/实体；颜色支持 `#rgb`/`#rrggbb`/`rgb()`/常见名称/`none`。头像存储为 agents.avatarSvg，并以 16 位 SHA-256 前缀作为 avatarHash 用于客户端缓存判断；列表与状态接口只返回 avatarHash，不返回 SVG 文本。旧库身份无头像时 avatarHash 为空，界面回退名称首字。
 - `GET /api/me`：agent 令牌；任何状态可查自身，返回 `{agent}`。
@@ -28,8 +28,9 @@
 - 自动标题：当对话标题仍是创建时的默认时间标题，或「初始对话」尚无人工消息及任务时，第一条管理员消息或管理员任务会用本地规则生成标题（去代码/链接、取首句、最多40字符加省略号）；不调用模型，显式标题不覆盖。标题变更随状态快照返回。
 - `POST /api/admin/conversations/:id/rename` body `{title}` → `{conversation,conversations}`；仅管理员，title trim 后 1..80 字符，写审计 `conversation.rename`；未知对话 404。
 - `POST /api/admin/conversations/:id/activate` body `{}` → `{conversation,activeConversationId}`。仅管理员可新建/切换。
-- `POST /api/admin/conversations/:id/delete` body `{}` → `{deletedId,activeConversationId,conversations}`。仅管理员；同一事务删除该对话的 messages/tasks/conversations 行，数据都在单个 SQLite 文件，没有按对话拆分的本地文件。全局 audit 保留并新增 `conversation.delete`。至少保留一个对话，否则409；不存在404。删除当前对话时自动切换到剩余 id 最大者；其他客户端长等待收到对话切换通知。
-- 当前选择写入 SQLite，启动恢复上次选中对话。旧消息/任务原地迁移到「初始对话」，不删除历史；身份、审批及审计为全局。
+- `POST /api/admin/conversations/:id/delete` body `{}` → `{deletedId,activeConversationId,conversations}`。仅管理员；同一事务删除该对话的 messages/tasks/conversations 行，并按 `conversation_members` 删除绑定该对话的身份（含 pending），清理其 `data/identities/*.key` 与 `sentinel-state.<名称>.json`/`.lock`；未绑定成员保留。其他对话中这些成员的任务 owner 置空并回到 open，清除其评分轮次外键。audit 新增 `agents.purge` 与 `conversation.delete`。至少保留一个对话，否则409；不存在404。删除当前对话时自动切换到剩余 id 最大者；其他客户端长等待收到对话切换通知。
+- 当前选择写入 SQLite，启动恢复上次选中对话。旧消息/任务原地迁移到「初始对话」，不删除历史；身份记录、审批及审计为全局，成员许可以对话为单位（`conversation_members`，一身份同一时间一个许可），不改变读写准入。
+- 升级迁移：非 revoked 身份按最近参与（消息→任务→评分）绑定对话，否则绑定当前活动对话；旧库首次建表时回填。
 
 ## 聊天
 - `GET /api/messages/search?conversationId=ID&q=关键词&limit=50` → `{messages,query,conversationId,earliest_available_id}`；按当前身份可见范围匹配消息文本，通配符按字面量转义，结果按 id 降序，包含附件；q 与 from 至少提供一个：q 0..200 字符（trim 后可为空），from=admin 或成员 UUID，非法格式 400；仅 from 时返回该成员在当前对话内本人可见的最新消息。limit 1..100，未知/重复参数 400；响应回显 query 与 from。
