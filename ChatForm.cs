@@ -459,7 +459,7 @@ internal sealed class ChatForm : Form
         heading.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         heading.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
         groupTitle = Identify(new Label { Text = "本地协作群", Dock = DockStyle.Fill, Font = new Font(Font.FontFamily, 16F, FontStyle.Bold), ForeColor = ink, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true }, "GroupTitle", "本地协作群");
-        groupSubtitle = new Label { Text = "人工指令 · 实时协作", Dock = DockStyle.Fill, ForeColor = muted, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
+        groupSubtitle = new Label { Name = "GroupSubtitle", Text = "人工指令 · 实时协作", Dock = DockStyle.Fill, ForeColor = muted, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
         connectionLabel = Identify(new Label { Text = "●  正在连接", Dock = DockStyle.Fill, ForeColor = muted, TextAlign = ContentAlignment.MiddleRight }, "ConnectionIndicator", "正在连接本机服务");
         var headingActions = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty, Padding = Padding.Empty };
         headingActions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -1865,7 +1865,7 @@ internal sealed class ChatForm : Form
 
     private async Task BulkChangeAgentsAsync(string action)
     {
-        await MutateAsync("api/admin/agents/bulk", new { action = action }, action == "approve" ? "全部待审批成员已批准。" : "全部成员已撤销。", null);
+        await MutateAsync("api/admin/agents/bulk", new { action = action, conversationId = activeConversationId }, action == "approve" ? "本对话待审批成员已批准。" : "本对话成员已撤销。", null);
     }
 
     private async Task ChangeAgentAsync(string id, string status)
@@ -2848,7 +2848,7 @@ private async Task LoadStateAsync()
             }
             string summary = visibleAgents.Count == 0 ? "暂无成员 · 开启登记后等待申请" : "已批准 " + active + " · 待审批 " + pending + " · 已禁言 " + mutedCount;
             if (memberSummary.Text != summary) memberSummary.Text = summary;
-            string subtitle = active + " 位可协作成员" + (mutedCount > 0 ? " · " + mutedCount + " 人禁言" : "") + (thinkingCount > 0 ? " · " + thinkingCount + " 人思考中" : "") + (generatingCount > 0 ? " · " + generatingCount + " 人生成中" : "") + "  /  " + (registrationOpen ? "登记开放" : "登记关闭") + "  /  管理员视图";
+            string subtitle = "对话 #" + selectedId.ToString(CultureInfo.InvariantCulture) + "  /  " + active + " 位可协作成员" + (mutedCount > 0 ? " · " + mutedCount + " 人禁言" : "") + (thinkingCount > 0 ? " · " + thinkingCount + " 人思考中" : "") + (generatingCount > 0 ? " · " + generatingCount + " 人生成中" : "") + "  /  " + (registrationOpen ? "登记开放" : "登记关闭") + "  /  管理员视图";
             if (groupSubtitle.Text != subtitle) groupSubtitle.Text = subtitle;
             object pinnedObject;
             Dictionary<string, object> pinned = state.TryGetValue("pinnedMessage", out pinnedObject) ? pinnedObject as Dictionary<string, object> : null;

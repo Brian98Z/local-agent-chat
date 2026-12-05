@@ -30,6 +30,11 @@ export function createScoring(db) {
     CREATE INDEX IF NOT EXISTS scoring_rounds_conversation ON scoring_rounds(conversationId, id);
   `);
   const statement = (sql) => db.prepare(sql);
+  const eligibleAgents = `SELECT a.id FROM agents a JOIN conversation_members cm ON cm.agentId = a.id
+    WHERE cm.conversationId = ? AND a.status = 'active'`;
+  // Pre-isolation rounds can reference a role from another room. Keep admin history
+  // intact without exposing that role or its award through the member API.
+  const memberJoin = 'JOIN conversation_members cm ON cm.agentId = r.selectedAgentId AND cm.conversationId = r.conversationId';
   const positiveId = (value, name) => {
     if (!Number.isSafeInteger(value) || value < 1) throw new TypeError(`Invalid ${name}.`);
   };
@@ -55,7 +60,7 @@ export function createScoring(db) {
         let round = statement(`${roundQuery} WHERE r.conversationId = ? AND r.roundKey = ?`).get(conversationId, roundKey);
         if (!round) {
           if (!statement('SELECT 1 FROM conversations WHERE id = ?').get(conversationId)) throw new Error('Conversation not found.');
-          const agents = statement("SELECT id FROM agents WHERE status = 'active' ORDER BY id").all();
+          const agents = statement(`${eligibleAgents} ORDER BY a.id`).all(conversationId);
           if (!agents.length) throw new Error('No active members available for audit.');
           const selected = agents[randomInt(agents.length)].id;
           const result = statement('INSERT INTO scoring_rounds(conversationId,roundKey,selectedAgentId,selectedAt) VALUES (?,?,?,?)')
@@ -81,7 +86,7 @@ export function createScoring(db) {
         let round = statement(`${roundQuery} WHERE r.conversationId = ? AND r.roundKey = ?`).get(conversationId, roundKey);
         if (!round) {
           if (!statement('SELECT 1 FROM conversations WHERE id = ?').get(conversationId)) throw new Error('Conversation not found.');
-          if (statement("SELECT 1 FROM agents WHERE status = 'active' LIMIT 1").get()) {
+          if (statement(`${eligibleAgents} LIMIT 1`).get(conversationId)) {
             round = this.selectRound(conversationId, roundKey);
           } else {
             statement('INSERT INTO scoring_pending_rounds(conversationId,roundKey,createdAt) VALUES (?,?,?) ON CONFLICT(conversationId,roundKey) DO NOTHING')
@@ -118,20 +123,20 @@ export function createScoring(db) {
       return getRound(roundId);
     },
     getRound,
-    listRounds(conversationId) {
+    listRounds(conversationId, membersOnly = false) {
       positiveId(conversationId, 'conversation id');
-      const rounds = statement(`${roundQuery} WHERE r.conversationId = ? ORDER BY r.id DESC`).all(conversationId);
+      const rounds = statement(`${roundQuery} ${membersOnly ? memberJoin : ''} WHERE r.conversationId = ? ORDER BY r.id DESC`).all(conversationId);
       const pending = statement(`SELECT NULL AS id, conversationId, roundKey, NULL AS selectedAgentId,
         NULL AS selectedAt, NULL AS points, NULL AS evidence, NULL AS rationale,
         NULL AS adjudicator, NULL AS scoredAt FROM scoring_pending_rounds
         WHERE conversationId = ? ORDER BY createdAt DESC, roundKey DESC`).all(conversationId);
       return [...pending, ...rounds];
     },
-    leaderboard(conversationId) {
+    leaderboard(conversationId, membersOnly = false) {
       positiveId(conversationId, 'conversation id');
       return statement(`SELECT ag.id AS agentId, ag.name, SUM(a.points) AS points, COUNT(a.id) AS audits
         FROM scoring_awards a JOIN scoring_rounds r ON r.id = a.roundId
-        JOIN agents ag ON ag.id = r.selectedAgentId WHERE r.conversationId = ?
+        JOIN agents ag ON ag.id = r.selectedAgentId ${membersOnly ? memberJoin : ''} WHERE r.conversationId = ?
         GROUP BY ag.id, ag.name ORDER BY points DESC, audits DESC, ag.id`).all(conversationId);
     },
     // Call in the same transaction as deleting a conversation. Existing servers

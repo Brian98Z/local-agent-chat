@@ -8,7 +8,8 @@ import { DatabaseSync, backup } from 'node:sqlite';
 import { createPreflightPathGuard } from './preflight-path-guard.mjs';
 
 const source = dirname(fileURLToPath(import.meta.url));
-const files = ['Launcher.cs', 'ChatForm.cs', 'launcher-host.mjs', 'server.mjs', 'scoring.mjs', 'group-tools.mjs', 'vote-game-tools.mjs', 'erc20-tools.mjs', 'MCP.md', 'native-preflight.ps1', 'preflight-path-guard.mjs', 'preflight-path-guard.ps1', 'package.json', 'launcher.manifest', 'chat-icon.ico'];
+const listenerFiles = ['managed-sentinels.mjs', 'sentinel.mjs', 'mcp.mjs', 'agent-chat-sentinel/worker.mjs'];
+const files = ['Launcher.cs', 'ChatForm.cs', 'SvgAvatar.cs', 'launcher-host.mjs', 'server.mjs', ...listenerFiles, 'scoring.mjs', 'group-tools.mjs', 'vote-game-tools.mjs', 'erc20-tools.mjs', 'MCP.md', 'native-preflight.ps1', 'preflight-path-guard.mjs', 'preflight-path-guard.ps1', 'package.json', 'launcher.manifest', 'chat-icon.ico'];
 const usage = 'node hot-launcher.mjs start|bootstrap --store PATH --data-dir PATH [--port PORT] | install --store PATH | preflight --store PATH --data-dir PATH --sanitized-test-data yes | run --store PATH --data-dir PATH [--port PORT]';
 function fail(message) { throw new Error(message + '\n' + usage); }
 function parse(args) {
@@ -82,11 +83,12 @@ async function install(store) {
   mkdirSync(versions, { recursive: true });
   const id = new Date().toISOString().replace(/[:.]/g, '-') + '-' + randomUUID(), target = join(versions, id);
   mkdirSync(target);
+  mkdirSync(join(target, 'agent-chat-sentinel'));
   for (const name of files) copyFileSync(join(source, name), join(target, name));
   cpSync(join(source, 'public'), join(target, 'public'), { recursive: true, errorOnExist: true, force: false });
   if (digest(target) !== before || digest(source) !== before) throw new Error('Source changed during snapshot; candidate discarded.');
   const wpf = join(process.env.WINDIR || 'C:/Windows', 'Microsoft.NET/Framework64/v4.0.30319/WPF');
-  const child = spawn(compiler, ['/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/codepage:65001', '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Net.Http.dll', '/r:System.Web.Extensions.dll', '/r:System.Xaml.dll', '/r:' + join(wpf, 'WindowsBase.dll'), '/r:' + join(wpf, 'PresentationCore.dll'), '/r:' + join(wpf, 'PresentationFramework.dll'), '/r:' + join(wpf, 'WindowsFormsIntegration.dll'), '/win32manifest:' + join(target, 'launcher.manifest'), '/win32icon:' + join(target, 'chat-icon.ico'), '/out:' + join(target, 'LocalAgentChat.exe'), join(target, 'Launcher.cs'), join(target, 'ChatForm.cs')], { cwd: target, stdio: 'inherit', windowsHide: true });
+  const child = spawn(compiler, ['/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/codepage:65001', '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Net.Http.dll', '/r:System.Web.Extensions.dll', '/r:System.Xml.dll', '/r:System.Xaml.dll', '/r:' + join(wpf, 'WindowsBase.dll'), '/r:' + join(wpf, 'PresentationCore.dll'), '/r:' + join(wpf, 'PresentationFramework.dll'), '/r:' + join(wpf, 'WindowsFormsIntegration.dll'), '/win32manifest:' + join(target, 'launcher.manifest'), '/win32icon:' + join(target, 'chat-icon.ico'), '/out:' + join(target, 'LocalAgentChat.exe'), join(target, 'Launcher.cs'), join(target, 'ChatForm.cs'), join(target, 'SvgAvatar.cs')], { cwd: target, stdio: 'inherit', windowsHide: true });
   const result = await waitExit(child);
   if (result.code !== 0) throw new Error('Compilation failed; active version unchanged.');
   if (digest(source) !== before) throw new Error('Source changed during build; candidate discarded.');
@@ -175,7 +177,7 @@ async function preflight(store, data, expected) {
   } finally { await guard.close(); }
 }
 const delay = ms => new Promise(resolvePromise => setTimeout(resolvePromise, ms));
-const serviceFiles = ['launcher-host.mjs', 'server.mjs', 'scoring.mjs', 'group-tools.mjs', 'vote-game-tools.mjs', 'erc20-tools.mjs', 'package.json'];
+const serviceFiles = ['launcher-host.mjs', 'server.mjs', ...listenerFiles, 'scoring.mjs', 'group-tools.mjs', 'vote-game-tools.mjs', 'erc20-tools.mjs', 'package.json'];
 function serviceDigest(root) {
   const hash = createHash('sha256');
   function add(path, name) {

@@ -215,8 +215,8 @@ test('real HTTP and MCP lifecycle: approval, private visibility, ownership, revo
   assert.equal((await a('/api/tasks')).tasks.find(row => row.id === task.id).owner, null);
   await admin(`/api/admin/agents/${cid}`, { status: 'revoked' });
   await admin(`/api/admin/agents/${cid}`, { status: 'active' }, 409);
-  assert.equal((await c('/api/join', { name: 'Changed', token: cToken, model: 'model-changed' }, 200)).agent.status, 'revoked');
-  assert.equal((await c('/api/join', { name: 'Changed', token: cToken, model: 'model-changed' }, 200)).agent.model, 'model-gamma');
+  await c('/api/join', { name: 'Changed', token: cToken, model: 'model-changed' }, 409);
+  assert.equal((await c('/api/join', { name: 'Gamma', token: cToken, model: 'model-gamma' }, 200)).agent.status, 'revoked');
   await c('/api/messages', undefined, 403);
   const identity = join(dir, 'mcp-identity.key');
   const unconfigured = bridge(server, 'No Model', join(dir, 'no-model.key'), null);
@@ -334,45 +334,50 @@ test('conversations preserve history, isolate replies, wake readers and resume s
   await agent('/api/admin/conversations', {}, 403);
   const next = (await admin('/api/admin/conversations', { title: '新一轮' }, 201)).conversation;
   assert.notEqual(next.id, first);
-  assert.deepEqual((await agent('/api/messages')).messages, []);
-  assert.deepEqual((await agent('/api/tasks')).tasks, []);
+  assert.equal((await agent('/api/messages')).messages[0].id, old.id);
+  assert.equal((await agent('/api/tasks')).tasks[0].id, task.id);
   await agent('/api/messages', { text: '延迟旧回复', conversationId: first }, 409);
   await agent(`/api/tasks/${task.id}`, { action: 'claim' }, 409);
   assert.equal((await agent(`/api/messages?conversationId=${first}`)).messages[0].text, '旧对话原文');
-  const changed = await agent(`/api/events?conversationId=${first}&after=${old.id}&timeout=1`);
-  assert.equal(changed.reason, 'conversation_changed');
-  assert.equal(changed.conversationId, next.id);
-  assert.equal(changed.cursor, 0);
-  const waiting = agent(`/api/events?conversationId=${next.id}&after=0&timeout=5000`);
+  const bound = await agent(`/api/events?conversationId=${first}&after=${old.id}&timeout=1`);
+  assert.equal(bound.reason, 'timeout');
+  assert.equal(bound.conversationId, first);
+  assert.equal(bound.cursor, old.id);
+  await agent(`/api/events?conversationId=${next.id}&after=0&timeout=1`, undefined, 404);
+  const newToken = secret();
+  const newRole = client(server, newToken);
+  const newId = (await newRole('/api/join', { name: identity.name, token: newToken, model: identity.model, conversationId: next.id })).agent.id;
+  await admin(`/api/admin/agents/${newId}`, { status: 'active' });
+  const waiting = newRole(`/api/events?conversationId=${next.id}&after=0&timeout=5000`);
   const fresh = (await admin('/api/messages', { text: '新任务', conversationId: next.id })).message;
   const event = await waiting;
   assert.equal(event.reason, 'messages');
   assert.deepEqual(event.messages.map(m => m.text), ['新任务']);
   assert.equal(event.cursor, fresh.id);
-  const idle = await agent(`/api/events?conversationId=${next.id}&after=${fresh.id}&timeout=20`);
+  const idle = await newRole(`/api/events?conversationId=${next.id}&after=${fresh.id}&timeout=20`);
   assert.equal(idle.reason, 'timeout');
   const otherToken = secret();
   const other = client(server, otherToken);
   const otherId = (await other('/api/join', { name: '私聊隔离验证', token: otherToken, model: 'test-private' })).agent.id;
   await admin(`/api/admin/agents/${otherId}`, { status: 'active' });
   const invisibleWait = other(`/api/events?conversationId=${next.id}&after=${fresh.id}&timeout=100`);
-  await admin('/api/messages', { text: '仅指定成员可见', to: identity.id, conversationId: next.id });
+  await admin('/api/messages', { text: '仅指定成员可见', to: newId, conversationId: next.id });
   const hidden = await invisibleWait;
   assert.equal(hidden.reason, 'timeout');
   assert.deepEqual(hidden.messages, []);
   assert.equal(hidden.cursor, fresh.id);
-  const pauseCursor = (await agent('/api/messages')).cursor;
-  const mutedWait = agent(`/api/events?conversationId=${next.id}&after=${pauseCursor}&timeout=5000`);
-  await admin(`/api/admin/agents/${identity.id}`, { status: 'paused' });
-  assert.equal((await agent('/api/me')).agent.status, 'paused');
+  const pauseCursor = (await newRole('/api/messages')).cursor;
+  const mutedWait = newRole(`/api/events?conversationId=${next.id}&after=${pauseCursor}&timeout=5000`);
+  await admin(`/api/admin/agents/${newId}`, { status: 'paused' });
+  assert.equal((await newRole('/api/me')).agent.status, 'paused');
   const mutedNotice = (await admin('/api/messages', { text: '禁言仍可读', conversationId: next.id })).message;
   const mutedEvent = await mutedWait;
   assert.equal(mutedEvent.reason, 'messages');
   assert.deepEqual(mutedEvent.messages.map(m => m.text), ['禁言仍可读']);
   assert.equal(mutedEvent.cursor, mutedNotice.id);
-  await agent('/api/messages', { text: '禁言不可发' }, 403);
-  await agent('/api/tasks', { title: '禁言不可建任务' }, 403);
-  await admin(`/api/admin/agents/${identity.id}`, { status: 'active' });
+  await newRole('/api/messages', { text: '禁言不可发' }, 403);
+  await newRole('/api/tasks', { title: '禁言不可建任务' }, 403);
+  await admin(`/api/admin/agents/${newId}`, { status: 'active' });
   const auto = (await admin('/api/admin/conversations', {}, 201)).conversation;
   assert.match(auto.title, /^对话 /);
   await admin('/api/messages', { text: '请排查 8H42 启动器闪退。补充说明不进入标题', conversationId: auto.id });
@@ -403,8 +408,7 @@ test('conversations preserve history, isolate replies, wake readers and resume s
   const held = mcp.call('chat_wait', { conversationId: first, after: old.id, timeout: 5000 });
   await admin('/api/messages', { text: '唤醒等待者', conversationId: first });
   assert.equal(JSON.parse((await held).result.content[0].text).messages[0].text, '唤醒等待者');
-  const readNext = JSON.parse((await mcp.call('chat_read', { conversationId: next.id })).result.content[0].text);
-  assert.equal(readNext.messages[0].text, '新任务');
+  assert.equal((await mcp.call('chat_read', { conversationId: next.id })).result.isError, true);
   assert.equal((await mcp.call('chat_send', { text: '错误跨对话', conversationId: next.id })).result.isError, true);
   const port = Number(new URL(server.url).port);
   await stop(server.child);
@@ -668,12 +672,12 @@ test('conversation lists expose latestMessageId with member visibility scoping',
   await admin('/api/admin/registration', { open: true });
   const tokenA = secret(), tokenB = secret();
   const agentA = client(server, tokenA), agentB = client(server, tokenB);
+  const second = await admin('/api/admin/conversations', { title: '第二对话' }, 201);
   const idA = (await agentA('/api/join', { name: 'Unread A', token: tokenA, model: 'test' })).agent.id;
   await agentB('/api/join', { name: 'Unread B', token: tokenB, model: 'test' });
   await admin(`/api/admin/agents/${idA}`, { status: 'active' });
   await admin('/api/admin/agents/bulk', { action: 'approve' });
 
-  const second = await admin('/api/admin/conversations', { title: '第二对话' }, 201);
   const before = (await admin('/api/conversations')).conversations.find((conversation) => conversation.id === second.conversation.id);
   assert.equal(before.latestMessageId, 0);
 
@@ -1008,14 +1012,14 @@ test('administrator can delete a task with audit and permission checks', { timeo
 
 test('conversation deletion purges only members bound to that conversation', { timeout: 30000 }, async t => {
   const data = await mkdtemp(join(tempRoot, 'delete-conversation-'));
-  const server = await start(data);
+  let server = await start(data);
   t.after(async () => stop(server.child));
   const admin = client(server, server.admin);
   await admin('/api/admin/registration', { open: true });
   const tokenA = secret();
   const firstMember = client(server, tokenA);
-  await firstMember('/api/join', { name: 'First Member', token: tokenA, model: 'first-model' });
-  await admin(`/api/admin/agents/${(await firstMember('/api/me')).agent.id}`, { status: 'active' });
+  const firstId = (await firstMember('/api/join', { name: 'First Member', token: tokenA, model: 'first-model' })).agent.id;
+  await admin(`/api/admin/agents/${firstId}`, { status: 'active' });
   const identitiesDir = join(data, 'identities');
   await mkdir(identitiesDir, { recursive: true });
   const firstKey = join(identitiesDir, 'first.key');
@@ -1028,7 +1032,7 @@ test('conversation deletion purges only members bound to that conversation', { t
   await firstMember('/api/messages', { text: '第一段历史', conversationId: first });
   await firstMember('/api/tasks', { title: '第一段任务', conversationId: first });
   const second = (await admin('/api/admin/conversations', { title: '第二段' }, 201)).conversation;
-  await firstMember('/api/messages', { text: 'A 在第二段的留言', conversationId: second.id });
+  await firstMember('/api/messages', { text: 'A 在第二段的留言', conversationId: second.id }, 409);
   const tokenB = secret();
   const secondMember = client(server, tokenB);
   await secondMember('/api/join', { name: 'Second Member', token: tokenB, model: 'second-model' });
@@ -1041,6 +1045,14 @@ test('conversation deletion purges only members bound to that conversation', { t
   await writeFile(secondLock, '{}\n');
   await secondMember('/api/messages', { text: '第二段消息', conversationId: second.id });
   await secondMember('/api/tasks', { title: '第二段任务', conversationId: second.id });
+  // Older servers allowed a participant to work across rooms before its role was deleted.
+  const legacy = new DatabaseSync(join(data, 'chat.sqlite'));
+  try {
+    const now = new Date().toISOString();
+    legacy.prepare(`INSERT INTO messages("from","to",text,createdAt,conversationId) VALUES ('admin',?,'old private message',?,?)`).run(firstId, now, second.id);
+    legacy.prepare(`INSERT INTO tasks(title,description,status,owner,createdBy,createdAt,updatedAt,conversationId)
+      VALUES ('old completed task','','done',?,'admin',?,?,?)`).run(firstId, now, now, second.id);
+  } finally { legacy.close(); }
   await firstMember(`/api/admin/conversations/${first}/delete`, {}, 403);
   const deletedHistory = await admin(`/api/admin/conversations/${first}/delete`, {});
   assert.equal(deletedHistory.deletedId, first);
@@ -1059,7 +1071,10 @@ test('conversation deletion purges only members bound to that conversation', { t
   const state = await admin('/api/admin/state');
   assert.equal(state.conversations.length, 1);
   assert.ok(state.messages.some(row => row.text === '第二段消息'));
-  assert.ok(state.messages.some(row => row.text === 'A 在第二段的留言'));
+  assert.ok(!state.messages.some(row => row.text === 'A 在第二段的留言'));
+  assert.equal(state.messages.find(row => row.text === 'old private message').to, firstId);
+  assert.ok(!(await secondMember('/api/messages')).messages.some(row => row.text === 'old private message'));
+  assert.equal(state.tasks.find(row => row.title === 'old completed task').status, 'done');
   assert.ok(state.tasks.some(row => row.title === '第二段任务'));
   assert.ok(state.audit.some(row => row.action === 'conversation.delete' && row.target === String(first)));
   assert.ok(state.audit.some(row => row.action === 'agents.purge' && row.target === `conversation:${first}`));
@@ -1071,6 +1086,9 @@ test('conversation deletion purges only members bound to that conversation', { t
   await secondMember('/api/me', undefined, 401);
   await admin(`/api/admin/conversations/${third.id}/delete`, {}, 409);
   await admin('/api/admin/conversations/999999/delete', {}, 404);
+  await stop(server.child);
+  server = await start(data);
+  assert.deepEqual((await client(server, server.admin)('/api/conversations')).conversations.map(room => room.id), [third.id]);
 });
 
 test('conversation membership migration backfills legacy identities', { timeout: 30000 }, async t => {
@@ -1096,7 +1114,7 @@ test('conversation membership migration backfills legacy identities', { timeout:
   assert.equal(rows.length, 2);
 });
 
-test('rejoin moves the member permit to the current conversation', { timeout: 30000 }, async t => {
+test('roles are immutable, room-scoped and separately admitted even for the same name and model', { timeout: 30000 }, async t => {
   const data = await mkdtemp(join(tempRoot, 'membership-move-'));
   const server = await start(data);
   t.after(async () => stop(server.child));
@@ -1104,21 +1122,70 @@ test('rejoin moves the member permit to the current conversation', { timeout: 30
   await admin('/api/admin/registration', { open: true });
   const token = secret();
   const member = client(server, token);
-  const id = (await member('/api/join', { name: 'Mover', token, model: 'move-model' })).agent.id;
-  await admin(`/api/admin/agents/${id}`, { status: 'active' });
-  const first = (await admin('/api/conversations')).activeConversationId;
-  const second = (await admin('/api/admin/conversations', { title: '第二' }, 201)).conversation;
-  await member('/api/join', { name: 'Mover', token, model: 'move-model' }, 200);
-  const db = new DatabaseSync(join(data, 'chat.sqlite'), { readOnly: true });
-  const permits = db.prepare('SELECT conversationId FROM conversation_members WHERE agentId = ?').all(id);
-  db.close();
-  assert.deepEqual(permits.map(row => row.conversationId), [second.id]);
-  await admin(`/api/admin/conversations/${first}/delete`, {});
-  await member('/api/me');
-  const third = (await admin('/api/admin/conversations', { title: '第三' }, 201)).conversation;
-  await admin(`/api/admin/conversations/${second.id}/activate`, {});
-  await admin(`/api/admin/conversations/${second.id}/delete`, {});
+  const role = { name: 'Reviewer', token, model: 'shared-model', conversationId: 1 };
+  const original = (await member('/api/join', role)).agent;
+  assert.equal(original.conversationId, 1);
+  assert.equal((await member('/api/join', role, 200)).agent.id, original.id);
+  await member('/api/join', { ...role, name: 'Another' }, 409);
+  await member('/api/join', { ...role, model: 'different-model' }, 409);
+  await admin(`/api/admin/agents/${original.id}`, { status: 'active' });
+  const upload = { name: 'proof.txt', contentType: 'text/plain', data: 'eA==' };
+  const file = (await member('/api/attachments', upload, 201)).attachment;
+  const staged = (await admin('/api/attachments', upload, 201)).attachment;
+  const initial = (await member('/api/messages', { text: 'proof', attachmentIds: [file.id] })).message;
+  const held = member(`/api/events?conversationId=1&after=${initial.id}&timeout=250`);
+  const otherRoom = (await admin('/api/admin/conversations', { title: 'Second room' }, 201)).conversation.id;
+  await admin('/api/messages', { text: 'other room broadcast' });
+  const events = await held;
+  assert.equal(events.reason, 'timeout');
+  assert.equal(events.conversationId, 1);
+  assert.deepEqual(events.messages, []);
+  const own = await member('/api/conversations');
+  assert.deepEqual(own.conversations.map(row => row.id), [1]);
+  assert.equal(own.activeConversationId, 1);
+  assert.equal(own.canWrite, false);
+  for (const route of ['messages', 'tasks', 'agents', 'pinned', 'scoring', 'messages/search?q=proof']) {
+    await member(`/api/${route}${route.includes('?') ? '&' : '?'}conversationId=${otherRoom}`, undefined, 404);
+  }
+  for (const [route, payload] of [['messages', { text: 'late' }], ['tasks', { title: 'late' }], ['attachments', upload],
+    ['avatar', { avatarSvg: AVATAR }], ['activity', { state: 'idle' }]]) await member(`/api/${route}`, payload, 409);
+  await member('/api/group-tools/invoke', { name: 'poll.list', arguments: { conversationId: otherRoom } }, 404);
+  await member('/api/group-tools/invoke', { name: 'game.roll', arguments: { conversationId: 1, count: 1, sides: 6, clientRequestId: 'late' } }, 409);
+  await member('/api/join', { ...role, conversationId: otherRoom }, 409);
+  const newToken = secret(), second = client(server, newToken);
+  await second('/api/join', { ...role, token: newToken }, 409);
+  const secondRole = (await second('/api/join', { ...role, token: newToken, conversationId: otherRoom })).agent;
+  assert.notEqual(secondRole.id, original.id);
+  assert.equal(secondRole.status, 'pending');
+  await admin(`/api/admin/agents/${original.id}`, { status: 'revoked' }, 404);
+  assert.deepEqual((await admin('/api/admin/state')).agents.map(row => row.id), [secondRole.id]);
+  await admin('/api/admin/agents/bulk', { action: 'approve', conversationId: 1 }, 409);
+  assert.equal((await second('/api/me')).agent.status, 'pending');
+  await admin('/api/admin/agents/bulk', { action: 'approve', conversationId: otherRoom });
+  assert.deepEqual((await second('/api/agents')).agents.map(row => row.id), [secondRole.id]);
+  assert.deepEqual((await member('/api/agents')).agents.map(row => row.id), [original.id]);
+  await second(`/api/avatars/${original.id}`, undefined, 404);
+  await second(`/api/attachments/${file.id}`, undefined, 404);
+  await admin('/api/messages', { text: '', attachmentIds: [staged.id] }, 404);
+  await second('/api/messages', { text: 'misdirected', to: original.id }, 404);
+  await second('/api/messages', { text: 'reply', replyTo: initial.id }, 404);
+  const mentions = (await admin('/api/messages', { text: '@Reviewer' })).message.mentions;
+  assert.deepEqual(mentions, [secondRole.id]);
+  const rounds = (await second('/api/scoring')).rounds;
+  assert.deepEqual(rounds.map(row => row.selectedAgentId).sort(), [null, secondRole.id].sort());
+  const revokedWait = second(`/api/events?conversationId=${otherRoom}&after=999999&timeout=5000`, undefined, 403);
+  await admin('/api/admin/agents/bulk', { action: 'revoke', conversationId: otherRoom });
+  await revokedWait;
+  assert.equal((await member('/api/me')).agent.status, 'active');
+  await second('/api/messages', undefined, 403);
+  await admin('/api/admin/conversations/1/activate', {});
+  assert.equal((await member('/api/join', role, 200)).agent.id, original.id);
+  assert.equal((await member('/api/conversations')).canWrite, true);
+  const deletedWait = member('/api/events?conversationId=1&after=999999&timeout=5000', undefined, 401);
+  await admin('/api/admin/conversations/1/delete', {});
+  await deletedWait;
   await member('/api/me', undefined, 401);
+  await member('/api/join', { ...role, conversationId: otherRoom }, 409);
 });
 
 test('bulk approval activates pending members and bulk revocation removes all access', { timeout: 30000 }, async t => {
@@ -1298,7 +1365,7 @@ test('sentinel hot-update stage 1: config soft-reload next poll and cursor survi
   await new Promise((r) => setTimeout(r, 1500));
   await writeConfig({ B: { identity: join(data, 'b.key'), model: 'm2' } }, 'B');
   const out3 = await collect(third, /config 软重载生效/);
-  assert.match(out3.text, /config 软重载生效：agents=1 defaultAgent=B/, '运行中变更 config 应在下一轮软重载生效');
+  assert.match(out3.text, /config 软重载生效：agents=1/, '运行中变更 config 应在下一轮软重载生效');
   await stop(third);
   await writeFile(join(data, 'state.json'), '{broken');
   const broken = spawnSync(process.execPath, [join(root, 'sentinel.mjs'), '--config', configPath, '--once'], { encoding: 'utf8', timeout: 30000 });
@@ -1361,7 +1428,7 @@ test('sentinel prioritizes explicit mentions without expanding private routing',
   const run = spawnSync(process.execPath, [join(root, 'sentinel.mjs'), '--config', configPath, '--once', '--dry-run', '--after', '0'], { encoding: 'utf8', timeout: 20000 });
   assert.equal(run.status, 0, run.stderr);
   const records = [...run.stdout.matchAll(/"agent":\s*"([^"]+)"[\s\S]*?"messageId":\s*(\d+)/g)].map(match => [Number(match[2]), match[1]]);
-  assert.deepEqual(records, [[2, 'Beta'], [3, 'Alpha'], [4, 'Alpha'], [1, 'Alpha']]);
+  assert.deepEqual(records, [[2, 'Beta'], [3, 'Alpha'], [4, 'Alpha'], [1, 'Alpha'], [1, 'Beta']]);
   const prompts = [...run.stdout.matchAll(/"messageId":\s*(\d+),\s*"prompt":\s*("(?:[^"\\]|\\.)*")/g)];
   const publicPrompt = JSON.parse(prompts.find(match => Number(match[1]) === 4)[2]);
   assert.equal(publicPrompt.includes('@Beta private'), false);
@@ -1387,7 +1454,7 @@ test('sentinel dead-letter: failing worker retries then broadcasts dead-letter i
     logDir: join(data, 'logs'),
     url: server.url,
     lockPath: join(data, 'lock'),
-    defaultAgent: 'DL',
+    agent: 'DL',
     agents: {
       DL: {
         identity: identityPath,

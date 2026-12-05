@@ -1134,14 +1134,14 @@ $('registration-button').addEventListener('click', () => {
   void mutate('/api/admin/registration', { open }, open ? '已开启新成员登记。' : '已关闭新成员登记。');
 });
 $('bulk-approve').addEventListener('click', () => {
-  void mutate('/api/admin/agents/bulk', { action: 'approve' }, '全部待审批成员已批准。');
+  void mutate('/api/admin/agents/bulk', { action: 'approve', conversationId: activeConversationId }, '本对话待审批成员已批准。');
 });
 $('bulk-revoke').addEventListener('click', () => {
   if (!state) return;
   const count = state.agents.filter((agent) => agent.status !== 'revoked').length;
   if (!count) return;
   if (!window.confirm(`将撤销全部 ${count} 名成员，并释放其未完成任务。此操作不可恢复，继续？`)) return;
-  void mutate('/api/admin/agents/bulk', { action: 'revoke' }, '全部成员已撤销。');
+  void mutate('/api/admin/agents/bulk', { action: 'revoke', conversationId: activeConversationId }, '本对话成员已撤销。');
 });
 $('message-recipient').addEventListener('change', updateControls);
 $('message-text').addEventListener('input', updateMentionMenu);

@@ -32,6 +32,9 @@ function validateConfig(value) {
   for (const key of ['projectDir', 'db', 'state', 'logDir', 'lockPath', 'url', 'omp']) {
     if (value[key] !== undefined && (typeof value[key] !== 'string' || !value[key].trim())) fail(`${key} 必须是非空字符串`);
   }
+  if (value.managed !== undefined && typeof value.managed !== 'boolean') fail('managed 必须是布尔值');
+  if (value.memberId !== undefined && (typeof value.memberId !== 'string' || !value.memberId.trim())) fail('memberId 必须是非空字符串');
+  if (value.startAfter !== undefined && (!Number.isSafeInteger(value.startAfter) || value.startAfter < 0)) fail('startAfter 必须是非负整数');
   if (value.execModel !== undefined && typeof value.execModel !== 'string') fail('execModel 必须是字符串');
   if (value.url !== undefined) {
     let url;
@@ -59,6 +62,10 @@ function validateConfig(value) {
       if (agent.worker !== undefined) validateWorker(agent.worker, `agents.${name}.worker`);
     }
   }
+  if (value.managed) {
+    if (!value.memberId || value.startAfter === undefined) fail('managed 必须同时提供 memberId 和 startAfter');
+    if (!value.agent || !value.agents || !value.agents[value.agent]) fail('managed 必须绑定 agent 及其 agents 配置');
+  }
   const checkEffectiveWorker = (worker, label) => {
     const args = worker.args || [];
     if (worker.input === 'arg' && !args.some((arg) => arg.includes('{prompt}'))) fail(`${label} 的 arg 输入缺少 {prompt}`);
@@ -81,6 +88,9 @@ try {
 }
 
 const projectDir = resolve(config.projectDir || scriptDir);
+const managed = config.managed === true;
+const managedMemberId = managed ? config.memberId : null;
+let observationCursor = 0; // separate wake cursor while an uncertain send is held for review
 const dbPath = resolve(options['--db'] || config.db || join(projectDir, 'data', 'chat.sqlite'));
 const statePath = resolve(config.state || join(projectDir, 'data', 'sentinel-state.json'));
 const logDir = resolve(config.logDir || join(projectDir, 'data', 'sentinel-logs'));
@@ -203,6 +213,8 @@ let lastProcessed = Number(options['--after'] ?? 0);
 let hasSavedCursor = false;
 let completedOutOfOrder = new Set();
 let pendingMessageId = null;
+let managedEventAbort = null;
+const activeChildren = new Set();
 try {
   const saved = JSON.parse(await readFile(statePath, 'utf8'));
   if (!saved || typeof saved !== 'object' || Array.isArray(saved) || !Number.isSafeInteger(saved.lastProcessed) || saved.lastProcessed < 0 || (saved.pendingMessageId != null && (!Number.isSafeInteger(saved.pendingMessageId) || saved.pendingMessageId < 1)) || (saved.completedOutOfOrder !== undefined && (!Array.isArray(saved.completedOutOfOrder) || saved.completedOutOfOrder.some(id => !Number.isSafeInteger(id) || id <= saved.lastProcessed)))) {
@@ -242,16 +254,18 @@ function reportSupervisorStatus(event) {
     // Parent channel already gone; the sentinel must keep running.
   }
 }
-if (options['--after'] === undefined && !hasSavedCursor) lastProcessed = latestId;
+if (options['--after'] === undefined && !hasSavedCursor) lastProcessed = managed ? Number(config.startAfter) : latestId;
 
 const messagesQuery = conversationFilter === null
   ? db.prepare('SELECT id,conversationId,"from","to",text,createdAt FROM messages WHERE id > ? AND "from" = \'admin\' ORDER BY id')
   : db.prepare('SELECT id,conversationId,"from","to",text,createdAt FROM messages WHERE id > ? AND "from" = \'admin\' AND conversationId = ? ORDER BY id');
-const activeAgentsQuery = db.prepare("SELECT id,name,status,model FROM agents WHERE status = 'active' ORDER BY createdAt");
+const activeAgentsQuery = managed
+  ? db.prepare("SELECT a.id,a.name,a.status,a.model FROM agents a JOIN conversation_members cm ON cm.agentId=a.id WHERE a.status='active' AND cm.conversationId=? ORDER BY a.createdAt")
+  : db.prepare("SELECT id,name,status,model FROM agents WHERE status = 'active' ORDER BY createdAt");
 const messageById = db.prepare('SELECT id,name FROM agents WHERE id = ?');
 
 function agents() {
-  return activeAgentsQuery.all();
+  return managed ? activeAgentsQuery.all(conversationFilter) : activeAgentsQuery.all();
 }
 
 // Schema checks and statement preparation happen once, not for every dispatched message.
@@ -324,6 +338,7 @@ function buildPrompt(agent, message, history) {
 }
 
 function runProcess(command, args, options = {}) {
+  if (stopped) throw new Error('Listener is stopping.');
   return new Promise((resolveProcess) => {
     const child = spawn(command, args, {
       cwd: options.cwd || projectDir,
@@ -331,6 +346,7 @@ function runProcess(command, args, options = {}) {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, ...(options.env || {}) },
     });
+    activeChildren.add(child);
     let inputError = '';
     child.stdin.on('error', (error) => { inputError = error.message; });
     if (options.stdin !== undefined) child.stdin.end(String(options.stdin));
@@ -351,10 +367,12 @@ function runProcess(command, args, options = {}) {
       if (stderr.length < cap) stderr += chunk.slice(0, cap - stderr.length);
     });
     child.once('error', (error) => {
+      activeChildren.delete(child);
       clearTimeout(timer);
       resolveProcess({ code: -1, stdout, stderr: stderr + '\n' + error.message });
     });
     child.once('close', (code, signal) => {
+      activeChildren.delete(child);
       clearTimeout(timer);
       resolveProcess({ code: inputError ? -1 : (code ?? -1), signal, stdout, stderr: stderr + (inputError ? '\nstdin: ' + inputError : '') });
     });
@@ -371,16 +389,14 @@ function cleanReply(text) {
 async function generateReply(agent, prompt, execModel) {
   const configured = agentsConfig[agent.name] || {};
   const worker = { ...defaultWorker, ...(configured.worker || {}) };
-  const promptFile = join(logDir, `prompt-${timestamp()}-${agent.name}.txt`);
-  const replyFile = join(logDir, `reply-${timestamp()}-${agent.name}.txt`);
+  const safeAgentKey = managed && managedMemberId ? managedMemberId : agent.name.replace(/[^\p{L}\p{N}_.-]/gu, '_');
+  const promptFile = join(logDir, `prompt-${timestamp()}-${safeAgentKey}.txt`);
+  const replyFile = join(logDir, `reply-${timestamp()}-${safeAgentKey}.txt`);
   await writeFile(promptFile, prompt, 'utf8');
-  const replace = (value) => String(value)
-    .replace(/\{promptFile\}/g, promptFile)
-    .replace(/\{replyFile\}/g, replyFile)
-    .replace(/\{projectDir\}/g, projectDir)
-    .replace(/\{execModel\}/g, execModel || '')
-    .replace(/\{prompt\}/g, prompt);
-  const args = (worker.args || []).map(replace);
+  const args = managed
+    ? worker.args.map((value, i) => i > 0 && worker.args[i - 1] === '--prompt-file' ? promptFile : value)
+    : (worker.args || []).map(value => String(value).replace(/\{(promptFile|replyFile|projectDir|execModel|prompt)\}/g,
+      (_, key) => ({ promptFile, replyFile, projectDir, execModel, prompt })[key]));
   const input = worker.input || 'arg';
   const outputMode = worker.output || 'stdout';
   if (input === 'arg' && !(worker.args || []).some((value) => String(value).includes('{prompt}'))) {
@@ -392,7 +408,7 @@ async function generateReply(agent, prompt, execModel) {
   if (outputMode === 'file' && !(worker.args || []).some((value) => String(value).includes('{replyFile}'))) {
     throw new Error('worker.output=file 但 args 未包含 {replyFile}');
   }
-  const result = await runProcess(replace(worker.command), args, {
+  const result = await runProcess(worker.command, args, {
     cwd: projectDir,
     timeout: worker.timeoutMs || 200000,
     stdin: input === 'stdin' ? prompt : '',
@@ -420,6 +436,20 @@ async function sendReply(agent, message, replyText) {
     log(`跳过 ${agent.name}：身份文件不存在 ${identity}`);
     return false;
   }
+  if (managed) {
+    const token = readFileSync(identity, 'utf8').trim();
+    const response = await fetch(endpoint('/api/messages'), { method: 'POST', redirect: 'error',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(10000),
+      body: JSON.stringify({ text: replyText, conversationId: conversationFilter, replyTo: message.id,
+        clientMessageId: `sentinel:${message.id}`, ...(message.to ? { to: 'admin' } : {}) }) });
+    const result = await response.json();
+    if (response.ok) return true;
+    if (response.status === 403 || (response.status === 409 && result.error === 'Conversation is no longer active.')) {
+      log(`放弃消息 #${message.id} 的回复：许可已变化，不转投其他对话`);
+      return true;
+    }
+    return false;
+  }
   const model = configured.model || agent.model || '';
   const replyFile = join(logDir, `reply-${message.id}-${timestamp()}.txt`);
   await writeFile(replyFile, replyText + '\n', 'utf8');
@@ -441,11 +471,12 @@ async function sendReply(agent, message, replyText) {
 async function handleMessage(message, discoveredAt) {
   const active = agents();
   let targets = route(message, active);
+  if (managed && !targets.some(agent => agent.id === managedMemberId)) return;
   if (!targets.length) {
     throw new Error(`消息 #${message.id} 无可用 active 成员，保留待核对状态`);
   }
   if (selfAgent) {
-    const own = targets.find((agent) => agent.name === selfAgent);
+    const own = targets.find((agent) => managed ? agent.id === managedMemberId : agent.name === selfAgent);
     if (!own) {
       log(`跳过消息 #${message.id}：路由目标 ${targets.map((agent) => agent.name).join(',')} 非本成员 ${selfAgent}`);
       return;
@@ -470,7 +501,7 @@ async function handleMessage(message, discoveredAt) {
     let reply = null;
     let lastError = '';
     let generatedAt = workerStartedAt;
-    for (let attempt = 1; attempt <= 2 && !reply; attempt += 1) {
+    for (let attempt = 1; attempt <= 2 && !reply && !stopped; attempt += 1) {
       try {
         const result = await generateReply(agent, prompt, execModel);
         const generated = cleanReply(result.text);
@@ -480,14 +511,15 @@ async function handleMessage(message, discoveredAt) {
           reply = generated;
           break;
         }
-        lastError = `exit=${result.code} stderr=${result.stderr.slice(-800)}`;
+        lastError = `exit=${result.code}`;
       } catch (error) {
         lastError = error && error.message ? error.message : String(error);
       }
       log(`${agent.name} 生成失败（第 ${attempt}/2 次）：${lastError}`);
     }
+    if (stopped) throw new Error('Listener stopped during generation.');
     if (!reply) {
-      const deadLetter = `[死信] 消息 #${message.id} 交给 ${agent.name} 处理时 worker 连续 2 次失败，本轮无法回复（摘要：${String(lastError).slice(0, 200)}）。请管理员知悉，可重新派发该任务。`;
+      const deadLetter = `[死信] 消息 #${message.id} 交给 ${agent.name} 处理时 worker 连续 2 次失败，本轮无法回复，请管理员知悉，可重新派发该任务。`;
       const deadSent = await sendReply(agent, message, deadLetter);
       log(`消息 #${message.id} 死信通知${deadSent ? (message.to ? '已定向管理员' : '已广播') : '发送失败（身份或网络不可用）'}`);
       if (!deadSent) throw new Error(`消息 #${message.id} 死信发送失败或结果不确定，需人工核对`);
@@ -557,21 +589,53 @@ async function memberIdentityAlive() {
   const configured = selfAgent ? agentsConfig[selfAgent] : null;
   if (!configured || !configured.identity) return true;
   let token;
-  try {
-    token = readFileSync(resolvePath(configured.identity), 'utf8').trim();
-  } catch {
-    return false;
-  }
+  try { token = readFileSync(resolvePath(configured.identity), 'utf8').trim(); } catch { return false; }
   if (!/^[a-f0-9]{64}$/i.test(token)) return false;
   try {
-    const response = await fetch(endpoint('/api/me'), {
-      headers: { Authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(2000),
-    });
-    return response.status !== 401 && response.status !== 403;
-  } catch {
-    return true; // connectivity is handled by serverReachable
-  }
+    const response = await fetch(endpoint('/api/me'), { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(2000) });
+    if (response.status === 401 || response.status === 403) return false;
+    if (managed && response.ok) {
+      const { agent } = await response.json();
+      return agent?.id === managedMemberId && ['active', 'paused'].includes(agent.status);
+    }
+    return response.ok;
+  } catch { return true; }
+}
+
+async function managedCheck() {
+  if (stopped || managedEventAbort) return true;
+  const configured = selfAgent ? agentsConfig[selfAgent] : null;
+  let token;
+  try { token = readFileSync(resolvePath(configured.identity), 'utf8').trim(); } catch { identityLost = true; return false; }
+  const controller = new AbortController();
+  managedEventAbort = controller;
+  try {
+    const url = new URL('/api/events', baseUrl);
+    url.searchParams.set('conversationId', String(conversationFilter));
+    url.searchParams.set('after', String(Math.max(lastProcessed, observationCursor)));
+    url.searchParams.set('timeout', '25000');
+    const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(32000)]) });
+    if (response.status === 401 || response.status === 403) { identityLost = true; return false; }
+    if (!response.ok) return false;
+    const payload = await response.json();
+    if (payload.changed) { identityLost = true; return false; }
+    const cursor = Number(payload.cursor ?? lastProcessed);
+    if (pendingMessageId !== null) { observationCursor = cursor; return true; }
+    const messages = (payload.messages || []).filter((message) => message.from === 'admin');
+    for (const message of messages) {
+      if (stopped) break;
+      if (!dryRun) { pendingMessageId = message.id; await saveState(); }
+      await handleMessage(message, Date.now());
+      lastProcessed = message.id;
+      pendingMessageId = null;
+      await saveState();
+    }
+    if (!stopped) { lastProcessed = Math.max(lastProcessed, cursor); completedOutOfOrder.clear(); await saveState(); }
+    return true;
+  } catch (error) {
+    if (!controller.signal.aborted) log('managed 长轮询失败：' + (error?.message || error));
+    return false;
+  } finally { managedEventAbort = null; }
 }
 
 async function check() {
@@ -599,6 +663,7 @@ async function check() {
         return false;
       }
     }
+    if (managed) return await managedCheck();
     if (pendingMessageId !== null) {
       log(`消息 #${pendingMessageId} 的处理或发送结果不确定，已暂停；请停止哨兵并人工核对后处理状态文件`);
       return false;
@@ -645,6 +710,8 @@ async function check() {
 }
 
 async function stop() {
+  if (managedEventAbort) managedEventAbort.abort();
+  for (const child of activeChildren) { try { child.kill(); } catch { } }
   if (stopped) return;
   stopped = true;
   clearInterval(timer);
@@ -655,12 +722,14 @@ async function stop() {
   }
   stopLockHeartbeat();
   releaseLock();
-  if (identityLost) {
+  if (identityLost && !managed) {
     try { unlinkSync(statePath); } catch { /* already removed by the room reset */ }
   }
   try { db.close(); } catch { }
   process.exit(0);
 }
+if (managed) process.on('message', (message) => { if (message === 'managed-stop' || message?.type === 'managed-stop') void stop(); });
+if (managed) process.once('disconnect', () => { void stop(); });
 
 process.once('SIGINT', stop);
 process.once('SIGTERM', stop);

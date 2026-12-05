@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
@@ -9,6 +10,7 @@ import { createScoring } from './scoring.mjs';
 import { createGroupTools } from './group-tools.mjs';
 import { registerVoteGameTools } from './vote-game-tools.mjs';
 import { registerERC20Tools } from './erc20-tools.mjs';
+import { createManagedSentinels } from './managed-sentinels.mjs';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const JSON_HEADERS = { 'Content-Type': 'application/json; charset=utf-8' };
@@ -36,9 +38,14 @@ function options(argv) {
   const seen = new Set();
   for (let index = 0; index < argv.length; index += 2) {
     const key = argv[index];
+    if (key === '--managed-sentinels' && !result.managedSentinels) {
+      result.managedSentinels = true;
+      index--;
+      continue;
+    }
     const value = argv[index + 1];
     if (!['--port', '--data-dir'].includes(key) || value === undefined || seen.has(key)) {
-      throw new Error('Usage: node server.mjs [--port 0..65535] [--data-dir PATH]');
+      throw new Error('Usage: node server.mjs [--port 0..65535] [--data-dir PATH] [--managed-sentinels]');
     }
     seen.add(key);
     if (key === '--port') {
@@ -308,6 +315,7 @@ function start(config) {
         model TEXT NOT NULL DEFAULT '',
         createdAt TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS retired_member_keys (tokenHash TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS conversation_members (
         conversationId INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
         agentId TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
@@ -347,8 +355,8 @@ function start(config) {
       );
       CREATE INDEX IF NOT EXISTS tasks_owner_status ON tasks(owner, status);
     `);
-    db.prepare('INSERT OR IGNORE INTO conversations (id,title,createdAt) VALUES (1,?,?)').run('初始对话', new Date().toISOString());
-    db.exec('INSERT OR IGNORE INTO conversation_state (id,activeConversationId) VALUES (1,1)');
+    db.prepare('INSERT INTO conversations (title,createdAt) SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM conversations)').run('初始对话', new Date().toISOString());
+    db.exec('INSERT OR IGNORE INTO conversation_state (id,activeConversationId) SELECT 1,MIN(id) FROM conversations');
     for (const table of ['messages', 'tasks']) {
       const columns = db.prepare(`PRAGMA table_info(${table})`).all();
       if (!columns.some((column) => column.name === 'conversationId')) {
@@ -415,20 +423,28 @@ function start(config) {
 
   const scoring = createScoring(db);
   if (!hadConversationMembers) backfillConversationMembers(db);
+  // Stage uploads in the room in which they were authorized, including administrator uploads.
+  if (!db.prepare('PRAGMA table_info(attachments)').all().some(column => column.name === 'conversationId')) {
+    db.exec(`BEGIN IMMEDIATE;
+      ALTER TABLE attachments ADD COLUMN conversationId INTEGER REFERENCES conversations(id) ON DELETE CASCADE;
+      UPDATE attachments SET conversationId = COALESCE(
+        (SELECT conversationId FROM messages WHERE id = attachments.messageId),
+        (SELECT conversationId FROM conversation_members WHERE agentId = attachments.owner),
+        (SELECT activeConversationId FROM conversation_state WHERE id = 1));
+      COMMIT;`);
+  }
+  const invocation = new AsyncLocalStorage();
   const groupTools = createGroupTools();
-  function toolConversation(args, actor, writing) {
+  function toolConversation(args, writing) {
     if (stopping) fail(503, 'Server is stopping.');
-    if (!actor.admin) {
-      const current = getAgent(actor.id);
-      if (!current || !['active', 'paused'].includes(current.status)) fail(403, 'Member approval is required.');
-      if (writing && current.status !== 'active') fail(403, 'Agent is muted; write operations are not allowed.');
-    }
+    // Group handlers call back here after asynchronous RPC as well as on entry.
+    const current = authenticate(invocation.getStore(), writing ? 'active' : 'member');
     if (!Number.isSafeInteger(args.conversationId) || args.conversationId < 1) fail(400, 'conversationId is required.');
-    if (!getConversation(args.conversationId)) fail(404, 'Conversation not found.');
-    if (writing && args.conversationId !== activeConversationId()) fail(409, 'Conversation is no longer active.');
+    if (writing) return writeConversationId(args, current);
+    if ((!current.admin && args.conversationId !== current.conversationId) || !knownConversations.has(args.conversationId)) fail(404, 'Conversation not found.');
     return args.conversationId;
   }
-  const toolContext = { db, read: (args, actor) => toolConversation(args, actor, false), write: (args, actor) => toolConversation(args, actor, true) };
+  const toolContext = { db, read: args => toolConversation(args, false), write: args => toolConversation(args, true) };
   registerVoteGameTools(groupTools, toolContext);
   registerERC20Tools(groupTools, toolContext);
   groupTools.seal();
@@ -450,7 +466,7 @@ function start(config) {
       throw error;
     }
   }
-  const publicAgent = (row) => ({ id: row.id, name: row.name, status: row.status, model: row.model, createdAt: row.createdAt, avatarHash: row.avatarHash || '' });
+  const publicAgent = (row) => ({ id: row.id, name: row.name, status: row.status, model: row.model, conversationId: row.conversationId, createdAt: row.createdAt, avatarHash: row.avatarHash || '' });
   const setAvatar = (id, svg) => {
     const hash = avatarHash(svg);
     sql('UPDATE agents SET avatarSvg = ?, avatarHash = ? WHERE id = ?').run(svg, hash, id);
@@ -458,14 +474,16 @@ function start(config) {
     invalidateRoster();
     return hash;
   };
-  const getAgent = (id) => sql('SELECT id,name,status,model,createdAt,avatarHash FROM agents WHERE id = ?').get(id);
+  const roleQuery = `SELECT a.id,a.name,a.status,a.model,a.createdAt,a.avatarHash,cm.conversationId
+    FROM agents a LEFT JOIN conversation_members cm ON cm.agentId = a.id`;
+  const getAgent = id => sql(`${roleQuery} WHERE a.id = ?`).get(id);
+  const roleByHash = hash => sql(`${roleQuery} WHERE a.tokenHash = ?`).get(hash);
   const conversationsCache = new Map();
   const tasksCache = new Map();
   const agentsCache = new Map();
   const placeholderCache = new Map();
   const avatarBytesCache = new Map();
   const authCache = new Map();
-  const agentsByIdCache = new Map();
   const conversationsByIdCache = new Map();
   const knownConversations = new Set(sql('SELECT id FROM conversations').all().map((row) => row.id));
   const getTask = (id) => sql('SELECT * FROM tasks WHERE id = ?').get(id);
@@ -495,7 +513,7 @@ function start(config) {
         : sql(`SELECT c.id,c.title,c.createdAt,
           COALESCE((SELECT MAX(m.id) FROM messages m WHERE m.conversationId = c.id AND ((m."to" IS NULL AND m.toAdmin = 0) OR m."to" = ? OR m."from" = ?)),0) AS latestMessageId,
           CASE WHEN c.pinnedMessageId IS NOT NULL AND EXISTS (SELECT 1 FROM messages p WHERE p.id = c.pinnedMessageId AND p.conversationId = c.id AND ((p."to" IS NULL AND p.toAdmin = 0) OR p."to" = ? OR p."from" = ?)) THEN c.pinnedMessageId ELSE NULL END AS pinnedMessageId
-          FROM conversations c ORDER BY c.id DESC`).all(actor.id, actor.id, actor.id, actor.id);
+          FROM conversations c WHERE c.id = ?`).all(actor.id, actor.id, actor.id, actor.id, actor.conversationId);
       conversationsCache.set(key, rows);
       conversationsByIdCache.set(key, new Map(rows.map((row) => [row.id, row])));
     }
@@ -507,30 +525,33 @@ function start(config) {
     const byId = conversationsByIdCache.get(key);
     return byId ? byId.get(id) || null : null;
   }
-  function allAgentRows() {
-    let rows = agentsCache.get('all');
-    if (!rows) { rows = sql('SELECT id,name,status,model,createdAt,avatarHash FROM agents ORDER BY createdAt,id').all(); agentsCache.set('all', rows); }
-    return rows;
-  }
-  function activeAgentRows() {
-    let rows = agentsCache.get('active');
-    if (!rows) { rows = sql("SELECT id,name,status,model,createdAt,avatarHash FROM agents WHERE status = 'active' ORDER BY createdAt,id").all(); agentsCache.set('active', rows); }
+  function roomAgents(conversationId, activeOnly = false) {
+    const key = `${conversationId}:${activeOnly}`;
+    let rows = agentsCache.get(key);
+    if (!rows) {
+      rows = sql(`${roleQuery} WHERE cm.conversationId = ? ${activeOnly ? "AND a.status = 'active'" : ''} ORDER BY a.createdAt,a.id`).all(conversationId);
+      agentsCache.set(key, rows);
+    }
     return rows;
   }
   let activeConversationIdValue = sql('SELECT activeConversationId FROM conversation_state WHERE id = 1').get().activeConversationId;
   const activeConversationId = () => activeConversationIdValue;
+  const managed = config.managedSentinels ? createManagedSentinels({ db, root: ROOT, dataDir: config.dataDir,
+    getUrl: () => `http://127.0.0.1:${actualPort}` }) : null;
   let attachmentsExist = sql('SELECT EXISTS(SELECT 1 FROM attachments) AS present').get().present === 1;
 
-  function readConversationId(searchParams) {
+  function readConversationId(searchParams, actor) {
     if (searchParams.getAll('conversationId').length > 1) fail(400, 'Repeated conversationId parameter.');
     const value = searchParams.get('conversationId');
-    const id = value === null ? activeConversationId() : integer(value, 'conversationId', 1, Number.MAX_SAFE_INTEGER);
-    if (!knownConversations.has(id)) fail(404, 'Conversation not found.');
+    const ownId = actor.admin ? activeConversationId() : actor.conversationId;
+    const id = value === null ? ownId : integer(value, 'conversationId', 1, Number.MAX_SAFE_INTEGER);
+    if ((!actor.admin && id !== ownId) || !knownConversations.has(id)) fail(404, 'Conversation not found.');
     return id;
   }
 
-  function writeConversationId(body) {
+  function writeConversationId(body, actor) {
     const activeId = activeConversationId();
+    if (actor && !actor.admin && actor.conversationId !== activeId) fail(409, 'Conversation is no longer active.');
     if (body.conversationId === undefined) return activeId;
     if (!Number.isSafeInteger(body.conversationId) || body.conversationId < 1) fail(400, 'Invalid conversationId.');
     if (body.conversationId !== activeId) fail(409, 'Conversation is no longer active.');
@@ -580,7 +601,6 @@ function start(config) {
   function invalidateRoster() {
     rosterRevision += 1;
     agentsCache.clear();
-    agentsByIdCache.clear();
     authCache.clear();
   }
   function withAttachments(messages, skipAttachments = false) {
@@ -589,11 +609,13 @@ function start(config) {
     // patterns are cached until a join or status change bumps rosterRevision.
     let mentionMatcher = null;
     if (messages.some((message) => message.text.includes('@'))) {
-      if (!mentionCache || mentionCache.revision !== rosterRevision) {
-        const roster = activeAgentRows();
+      const conversationId = messages[0].conversationId;
+      if (!mentionCache || mentionCache.revision !== rosterRevision || mentionCache.conversationId !== conversationId) {
+        const roster = roomAgents(conversationId, true);
         const names = roster.map((agent) => agent.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
         mentionCache = {
           revision: rosterRevision,
+          conversationId,
           pattern: names.length ? new RegExp(`@(${names.join('|')})(?![\\p{L}\\p{N}_])`, 'giu') : null,
           byName: new Map(roster.map((agent) => [agent.name.toLowerCase(), agent.id])),
         };
@@ -760,17 +782,22 @@ function start(config) {
       fail(401, 'A valid bearer token is required.');
     }
     const hash = tokenHash(authorization.slice(7));
-    if (timingSafeEqual(Buffer.from(hash, 'hex'), adminHash)) {
+    const leasedId = managed?.resolveTokenHash(hash);
+    if (!leasedId && timingSafeEqual(Buffer.from(hash, 'hex'), adminHash)) {
       if (requirement === 'agent') fail(403, 'An agent identity is required.');
       return { id: 'admin', admin: true };
     }
-    let row = authCache.get(hash);
-    if (!row) {
-      row = sql('SELECT id,name,status,model,createdAt,avatarHash FROM agents WHERE tokenHash = ?').get(hash);
-      if (!row) fail(401, 'A valid bearer token is required.');
-      row = { ...row, admin: false };
-      authCache.set(hash, row);
+    let row;
+    if (leasedId) {
+      row = getAgent(leasedId); // A process lease is checked on every use, never cached.
+    } else {
+      row = authCache.get(hash);
+      if (!row) {
+        row = roleByHash(hash);
+        if (row) authCache.set(hash, row);
+      }
     }
+    if (!row) fail(401, 'A valid bearer token is required.');
     if (requirement === 'admin') fail(403, 'Administrator authorization is required.');
     // Muted (paused) members keep read access; only active members may write.
     if (requirement === 'active' && row.status !== 'active') {
@@ -778,24 +805,12 @@ function start(config) {
       fail(403, 'Agent is not active; administrator approval is required.');
     }
     if (requirement === 'member' && row.status !== 'active' && row.status !== 'paused') fail(403, 'Agent is not active; administrator approval is required.');
+    if (requirement !== 'agent' && !row.conversationId) fail(403, 'Conversation membership is required.');
+    if (requirement === 'active' && row.conversationId !== activeConversationId()) fail(409, 'Conversation is no longer active.');
     return row;
   }
 
-  function refreshMember(actor) {
-    if (stopping) fail(503, 'Server is stopping.');
-    if (actor.admin) return actor;
-    let row = agentsByIdCache.get(actor.id);
-    if (!row) {
-      row = allAgentRows().find((agent) => agent.id === actor.id) || null;
-      if (row) agentsByIdCache.set(actor.id, row);
-    }
-    if (!row) fail(401, 'A valid bearer token is required.');
-    // Muted members keep read access; revoked or pending members cannot continue waiting.
-    if (row.status !== 'active' && row.status !== 'paused') fail(403, 'Agent is not active; administrator approval is required.');
-    return row;
-  }
-
-  function waitForEvents(request, response, conversationId, after, timeout, actor) {
+  function waitForEvents(request, response, conversationId, after, timeout) {
     return new Promise((resolveWait, rejectWait) => {
       let settled = false;
       let deadlineTimer;
@@ -817,8 +832,8 @@ function start(config) {
       function check(timedOut = false) {
         if (settled) return;
         try {
-          const current = refreshMember(actor);
-          const activeId = activeConversationId();
+          const current = authenticate(request, 'member');
+          const activeId = current.admin ? activeConversationId() : current.conversationId;
           if (activeId !== conversationId) {
             finish(null, { conversationId: activeId, changed: true, messages: [], cursor: 0, reason: 'conversation_changed', earliest_available_id: earliestAvailableId(current, activeId) });
             return;
@@ -851,7 +866,7 @@ function start(config) {
       // Only authorization is polled; conversation/message reads are event-driven.
       authorizationTimer = setInterval(() => {
         try {
-          refreshMember(actor);
+          authenticate(request, 'member');
         } catch (error) {
           finish(error);
         }
@@ -899,14 +914,18 @@ function start(config) {
 
     if (path === '/api/join' && method === 'POST') {
       const body = await jsonBody(request);
-      fields(body, ['name', 'token', 'model', 'avatarSvg'], ['name', 'token', 'model']);
+      fields(body, ['name', 'token', 'model', 'avatarSvg', 'conversationId'], ['name', 'token', 'model']);
+      const conversationId = writeConversationId(body);
       const name = text(body.name, 'name', 1, 64, true);
       const model = text(body.model, 'model', 1, 80, true);
       const avatarSvg = Object.hasOwn(body, 'avatarSvg') ? validateAvatar(body.avatarSvg) : '';
       if (typeof body.token !== 'string' || !TOKEN_PATTERN.test(body.token)) fail(400, 'token must be 64 hexadecimal characters.');
       const hash = tokenHash(body.token);
-      const existing = sql('SELECT id,name,status,model,createdAt,avatarHash FROM agents WHERE tokenHash = ?').get(hash);
+      if (hash === adminHash.toString('hex') || managed?.resolveTokenHash(hash)) fail(403, 'This token cannot register a role.');
+      if (sql('SELECT 1 FROM retired_member_keys WHERE tokenHash = ?').get(hash)) fail(409, 'This role has been deleted.');
+      const existing = roleByHash(hash);
       if (existing) {
+        if (existing.conversationId !== conversationId || existing.name !== name || (existing.model && existing.model !== model)) fail(409, 'Token is bound to a different role.');
         // Revoked identities cannot write through re-join; only approved/muted members may update their avatar.
         const canUpdate = existing.status === 'active' || existing.status === 'paused';
         if (!existing.model && existing.status !== 'revoked') {
@@ -918,24 +937,20 @@ function start(config) {
           existing.avatarHash = setAvatar(existing.id, avatarSvg);
           audit(existing.id, 'agent.avatar', existing.id, new Date().toISOString());
         }
-        if (existing.status !== 'revoked') {
-          transaction(() => {
-            const joinedAt = new Date().toISOString();
-            sql('DELETE FROM conversation_members WHERE agentId = ?').run(existing.id);
-            sql('INSERT INTO conversation_members (conversationId, agentId, joinedAt) VALUES (?, ?, ?)').run(activeConversationId(), existing.id, joinedAt);
-          });
-        }
         return send(response, 200, { agent: publicAgent(existing) });
       }
       if (!avatarSvg) fail(400, 'New members must provide an SVG avatar in avatarSvg.');
       if (!registrationOpen) fail(403, 'New registration is closed.');
-      const nameKey = name.toLowerCase();
-      if (sql('SELECT id FROM agents WHERE nameKey = ?').get(nameKey)) fail(409, 'Name is already registered.');
+      // SQLite compares blobs and text distinctly. New scoped keys therefore cannot
+      // collide with a legacy text nameKey, even when the old name contains a colon.
+      const foldedName = name.toLowerCase(), nameKey = Buffer.from(`${conversationId}:${foldedName}`);
+      if (sql(`SELECT 1 FROM agents a JOIN conversation_members cm ON cm.agentId = a.id
+        WHERE cm.conversationId = ? AND a.nameKey IN (?,?)`).get(conversationId, nameKey, foldedName)) fail(409, 'Name is already registered in this conversation.');
       const now = new Date().toISOString();
       const id = randomUUID();
       transaction(() => {
         sql("INSERT INTO agents (id,name,nameKey,tokenHash,status,model,createdAt,avatarSvg,avatarHash) VALUES (?,?,?,?,'pending',?,?,?,?)").run(id, name, nameKey, hash, model, now, avatarSvg, avatarHash(avatarSvg));
-        sql('INSERT OR IGNORE INTO conversation_members (conversationId, agentId, joinedAt) VALUES (?, ?, ?)').run(activeConversationId(), id, now);
+        sql('INSERT INTO conversation_members (conversationId, agentId, joinedAt) VALUES (?, ?, ?)').run(conversationId, id, now);
         audit(id, 'agent.join', id, now);
       });
       invalidateRoster();
@@ -947,10 +962,12 @@ function start(config) {
     }
 
     if (path === '/api/avatar' && method === 'POST') {
+      authenticate(request, 'member');
+      const body = await jsonBody(request);
       const actor = authenticate(request, 'member');
       if (actor.admin) fail(403, 'An agent identity is required.');
-      const body = await jsonBody(request);
-      fields(body, ['avatarSvg'], ['avatarSvg']);
+      fields(body, ['avatarSvg', 'conversationId'], ['avatarSvg']);
+      writeConversationId(body, actor);
       const svg = validateAvatar(body.avatarSvg);
       setAvatar(actor.id, svg);
       audit(actor.id, 'agent.avatar', actor.id, new Date().toISOString());
@@ -958,9 +975,10 @@ function start(config) {
     }
 
     if (path.startsWith('/api/avatars/') && method === 'GET') {
-      authenticate(request, 'member');
+      const actor = authenticate(request, 'member');
       const match = /^\/api\/avatars\/([0-9a-f-]{36})$/.exec(path);
       if (!match) fail(404, 'Avatar not found.');
+      if (!actor.admin && getAgent(match[1])?.conversationId !== actor.conversationId) fail(404, 'Avatar not found.');
       const row = sql('SELECT avatarSvg,avatarHash FROM agents WHERE id = ?').get(match[1]);
       if (!row || !row.avatarSvg) fail(404, 'Avatar not found.');
       let cached = avatarBytesCache.get(match[1]);
@@ -992,7 +1010,7 @@ function start(config) {
         if (key !== 'conversationId') fail(400, 'Unknown pinned parameter.');
         if (url.searchParams.getAll(key).length > 1) fail(400, 'Repeated conversationId parameter.');
       }
-      const conversationId = readConversationId(url.searchParams);
+      const conversationId = readConversationId(url.searchParams, actor);
       const pinnedSelect = 'SELECT m.id,m."from",CASE WHEN m.toAdmin = 1 THEN \'admin\' ELSE m."to" END AS "to",m.text,m.createdAt,m.toAdmin,m.editedAt FROM conversations c JOIN messages m ON m.id = c.pinnedMessageId AND m.conversationId = c.id WHERE c.id = ?';
       const pinnedMessage = actor.admin
         ? sql(pinnedSelect).get(conversationId) || null
@@ -1002,7 +1020,8 @@ function start(config) {
 
     if (path === '/api/conversations' && method === 'GET') {
       const actor = authenticate(request, 'member');
-      return send(response, 200, { conversations: allConversations(actor), activeConversationId: activeConversationId() });
+      return send(response, 200, { conversations: allConversations(actor), activeConversationId: actor.admin ? activeConversationId() : actor.conversationId,
+        canWrite: actor.admin === true || (actor.status === 'active' && actor.conversationId === activeConversationId()) });
     }
 
     if (path === '/api/admin/conversations' && method === 'POST') {
@@ -1094,18 +1113,30 @@ function start(config) {
         scoring.deleteConversation(id);
         // Deleting a conversation removes only its participating identities and their local secrets.
         if (participants.length) {
-          const marks = participants.map(() => '?').join(',');
-          const ids = participants.map(row => row.id);
-          sql(`UPDATE tasks SET owner = NULL, status = CASE WHEN status = 'claimed' THEN 'open' ELSE status END WHERE owner IN (${marks})`).run(...ids);
-          sql(`DELETE FROM scoring_rounds WHERE selectedAgentId IN (${marks})`).run(...ids);
-          sql(`DELETE FROM agents WHERE id IN (${marks})`).run(...ids);
+          for (const member of participants) {
+            sql('INSERT INTO retired_member_keys VALUES (?)').run(member.tokenHash);
+            sql("UPDATE tasks SET owner = NULL, status = 'open' WHERE owner = ? AND status = 'claimed'").run(member.id);
+            sql('DELETE FROM attachments WHERE owner = ? AND messageId IS NULL').run(member.id);
+            // Retain an inert, anonymous FK target for pre-isolation private messages and
+            // scores in other rooms. Never null a private recipient into a broadcast.
+            const referenced = sql(`SELECT EXISTS(SELECT 1 FROM messages WHERE "to" = ?)
+              OR EXISTS(SELECT 1 FROM scoring_rounds WHERE selectedAgentId = ?) AS present`).get(member.id, member.id).present;
+            if (referenced) {
+              const tombstone = `deleted:${member.id}`;
+              sql(`UPDATE agents SET status='revoked',tokenHash=?,name='Deleted member',nameKey=?,model='',avatarSvg='',avatarHash='' WHERE id=?`)
+                .run(tombstone, Buffer.from(tombstone), member.id);
+            } else {
+              sql('DELETE FROM agents WHERE id = ?').run(member.id);
+            }
+          }
           audit('admin', 'agents.purge', 'conversation:' + id, now);
         }
         sql('DELETE FROM conversations WHERE id = ?').run(id);
         audit('admin', 'conversation.delete', id, now);
         return { deletedId: id, activeConversationId: nextActive, tokenHashes: participants.map(row => row.tokenHash), agentNames: participants.map(row => row.name) };
       });
-      purgeAgentFiles(result.tokenHashes, result.agentNames);
+      const survivingNames = new Set(sql('SELECT a.name FROM agents a JOIN conversation_members cm ON cm.agentId=a.id').all().map(row => row.name.toLowerCase()));
+      purgeAgentFiles(result.tokenHashes, result.agentNames.filter(name => !survivingNames.has(name.toLowerCase())));
       delete result.tokenHashes;
       delete result.agentNames;
       invalidateRoster();
@@ -1114,6 +1145,8 @@ function start(config) {
       conversationsByIdCache.clear();
       tasksCache.clear();
       knownConversations.delete(id);
+      avatarBytesCache.clear();
+      managed?.sync();
       wakeEventWaiters();
       return send(response, 200, { ...result, conversations: allConversations({ admin: true }) });
     }
@@ -1144,7 +1177,7 @@ function start(config) {
         messageRevision,
         pinnedMessageId,
         pinnedMessage,
-        agents: allAgentRows().map((agent) => withPresence(agent, now)),
+        agents: roomAgents(conversationId).map((agent) => withPresence(agent, now)),
         messages: includeMessages ? withAttachments(sql(`${messageProjection} WHERE conversationId = ? ORDER BY id DESC LIMIT 200`).all(conversationId).reverse()) : [],
         tasks: includeTasks ? allTasks(conversationId) : [],
         audit: includeAudit ? (auditCache ?? (auditCache = sql('SELECT * FROM audit ORDER BY id DESC LIMIT 200').all().reverse())) : [],
@@ -1197,26 +1230,25 @@ function start(config) {
       authenticate(request, 'admin');
       const body = await jsonBody(request);
       authenticate(request, 'admin');
-      fields(body, ['action'], ['action']);
+      fields(body, ['action', 'conversationId'], ['action']);
+      const conversationId = writeConversationId(body);
       if (!['approve', 'revoke'].includes(body.action)) fail(400, 'Invalid bulk action.');
       const now = new Date().toISOString();
       const result = transaction(() => {
         const status = body.action === 'approve' ? 'active' : 'revoked';
-        const targets = body.action === 'approve'
-          ? sql("SELECT id FROM agents WHERE status = 'pending'").all()
-          : sql("SELECT id FROM agents WHERE status != 'revoked'").all();
+        const targets = roomAgents(conversationId).filter(agent => body.action === 'approve' ? agent.status === 'pending' : agent.status !== 'revoked');
         for (const target of targets) {
           sql('UPDATE agents SET status = ? WHERE id = ?').run(status, target.id);
           audit('admin', `agent.${status}`, target.id, now);
           if (status === 'revoked') {
-            const released = sql("SELECT id FROM tasks WHERE owner = ? AND status = 'claimed'").all(target.id);
-            sql("UPDATE tasks SET status = 'open',owner = NULL,updatedAt = ? WHERE owner = ? AND status = 'claimed'").run(now, target.id);
+            const released = sql("UPDATE tasks SET status='open',owner=NULL,updatedAt=? WHERE conversationId=? AND owner=? AND status='claimed' RETURNING id").all(now, conversationId, target.id);
             for (const task of released) audit('admin', 'task.release', task.id, now);
           }
         }
         return { updated: targets.length };
       });
       invalidateRoster();
+      managed?.sync();
       tasksCache.clear();
       wakeEventWaiters();
       return send(response, 200, { action: body.action, updated: result.updated });
@@ -1298,19 +1330,19 @@ function start(config) {
       const now = new Date().toISOString();
       const agent = transaction(() => {
         const current = getAgent(id);
-        if (!current) fail(404, 'Agent not found.');
+        if (!current || current.conversationId !== activeConversationId()) fail(404, 'Agent not found.');
         const transitions = { pending: ['active', 'revoked'], active: ['paused', 'revoked'], paused: ['active', 'revoked'], revoked: [] };
         if (!transitions[current.status].includes(body.status)) fail(409, 'Agent status transition is not allowed.');
         sql('UPDATE agents SET status = ? WHERE id = ?').run(body.status, id);
         audit('admin', `agent.${body.status}`, id, now);
         if (body.status === 'paused' || body.status === 'revoked') {
-          const released = sql("SELECT id FROM tasks WHERE owner = ? AND status = 'claimed'").all(id);
-          sql("UPDATE tasks SET status = 'open',owner = NULL,updatedAt = ? WHERE owner = ? AND status = 'claimed'").run(now, id);
+          const released = sql("UPDATE tasks SET status='open',owner=NULL,updatedAt=? WHERE conversationId=? AND owner=? AND status='claimed' RETURNING id").all(now, current.conversationId, id);
           for (const task of released) audit('admin', 'task.release', task.id, now);
         }
         return getAgent(id);
       });
       invalidateRoster();
+      managed?.sync();
       tasksCache.clear();
       wakeEventWaiters();
       return send(response, 200, { agent });
@@ -1327,7 +1359,8 @@ function start(config) {
       if (typeof body.name !== 'string' || !/^[a-z][a-z0-9_.-]{0,63}$/.test(body.name) || !body.arguments || typeof body.arguments !== 'object' || Array.isArray(body.arguments)) fail(400, 'Invalid tool invocation.');
       const available = groupTools.list(actor).find(tool => tool.name === body.name);
       if (!available) fail(404, 'Tool not found or not permitted.');
-      try { return send(response, 200, { result: await groupTools.invoke(body.name, body.arguments, actor) }); }
+      if (available.permission === 'active') writeConversationId(body.arguments, authenticate(request));
+      try { return send(response, 200, { result: await invocation.run(request, () => groupTools.invoke(body.name, body.arguments, actor)) }); }
       catch (error) {
         if (error instanceof TypeError) fail(400, error.message);
         if ([400, 403, 404, 409, 422, 502, 503, 504].includes(error.statusCode)) fail(error.statusCode, error.message);
@@ -1336,9 +1369,9 @@ function start(config) {
     }
 
     if (path === '/api/scoring' && method === 'GET') {
-      authenticate(request, 'member');
-      const conversationId = readConversationId(url.searchParams);
-      return send(response, 200, { conversationId, leaderboard: scoring.leaderboard(conversationId), rounds: scoring.listRounds(conversationId) });
+      const actor = authenticate(request, 'member');
+      const conversationId = readConversationId(url.searchParams, actor);
+      return send(response, 200, { conversationId, leaderboard: scoring.leaderboard(conversationId, !actor.admin), rounds: scoring.listRounds(conversationId, !actor.admin) });
     }
     if (path === '/api/admin/scoring/rounds' && method === 'POST') {
       authenticate(request, 'admin');
@@ -1348,7 +1381,7 @@ function start(config) {
       const conversationId = writeConversationId(body);
       const roundKey = text(body.roundKey, 'roundKey', 1, 160, true);
       const existingRound = sql('SELECT id FROM scoring_rounds WHERE conversationId = ? AND roundKey = ?').get(conversationId, roundKey);
-      if (!existingRound && !sql("SELECT 1 FROM agents WHERE status = 'active' LIMIT 1").get()) fail(409, 'No active members available for audit.');
+      if (!existingRound && !roomAgents(conversationId, true).length) fail(409, 'No active members available for audit.');
       const round = scoring.selectRound(conversationId, roundKey);
       return send(response, 200, { round });
     }
@@ -1370,10 +1403,12 @@ function start(config) {
     }
 
     if (path === '/api/activity' && method === 'POST') {
-      const actor = authenticate(request, 'agent');
-      if (actor.status !== 'active' && actor.status !== 'paused') fail(403, 'Agent is not active; administrator approval is required.');
+      authenticate(request, 'member');
       const body = await jsonBody(request);
-      fields(body, ['state', 'detail'], ['state']);
+      const actor = authenticate(request, 'member');
+      if (actor.admin) fail(403, 'An agent identity is required.');
+      fields(body, ['state', 'detail', 'conversationId'], ['state']);
+      writeConversationId(body, actor);
       const state = text(body.state, 'state', 1, 16);
       if (!activityStates.includes(state)) fail(400, 'state must be thinking, generating, or idle.');
       const detail = Object.hasOwn(body, 'detail') ? text(body.detail, 'detail', 0, 80, true) : '';
@@ -1387,7 +1422,7 @@ function start(config) {
 
     if (path === '/api/agents' && method === 'GET') {
       const actor = authenticate(request, 'member');
-      const rows = actor.admin ? allAgentRows() : activeAgentRows();
+      const rows = roomAgents(readConversationId(url.searchParams, actor), !actor.admin);
       const now = Date.now();
       return send(response, 200, { agents: rows.map((agent) => withPresence(agent, now)) });
     }
@@ -1399,10 +1434,11 @@ function start(config) {
         if (url.searchParams.getAll(key).length > 1) fail(400, 'Repeated event parameter.');
       }
       const conversationId = integer(url.searchParams.get('conversationId'), 'conversationId', 1, Number.MAX_SAFE_INTEGER);
+      if (!actor.admin && actor.conversationId !== conversationId) fail(404, 'Conversation not found.');
       const after = integer(url.searchParams.get('after') ?? '0', 'after', 0, Number.MAX_SAFE_INTEGER);
       const timeout = integer(url.searchParams.get('timeout') ?? '25000', 'timeout', 1, 25000);
       if (!actor.admin) touchHeartbeat(actor.id);
-      const result = await waitForEvents(request, response, conversationId, after, timeout, actor);
+      const result = await waitForEvents(request, response, conversationId, after, timeout);
       if (!actor.admin && result !== null) touchHeartbeat(actor.id);
       if (result !== null) return send(response, 200, result);
       return;
@@ -1412,7 +1448,8 @@ function start(config) {
       authenticate(request);
       const body = await jsonBody(request, 14 * 1024 * 1024 + 65536);
       const actor = authenticate(request);
-      fields(body, ['name', 'contentType', 'data'], ['name', 'contentType', 'data']);
+      fields(body, ['name', 'contentType', 'data', 'conversationId'], ['name', 'contentType', 'data']);
+      const conversationId = writeConversationId(body, actor);
       const name = text(body.name, 'name', 1, 255);
       if (/[\x00-\x1f\x7f/\\]/.test(name)) fail(400, 'Invalid attachment name.');
       const contentType = text(body.contentType, 'contentType', 1, 127);
@@ -1423,7 +1460,7 @@ function start(config) {
       const quota = sql('SELECT COUNT(*) AS count, COALESCE(SUM(size), 0) AS bytes FROM attachments WHERE owner = ? AND messageId IS NULL').get(actor.id);
       if (quota.count >= 20 || quota.bytes + data.length > 50 * 1024 * 1024) fail(413, 'Unattached attachment quota exceeded.');
       const id = randomUUID();
-      sql('INSERT INTO attachments (id,owner,name,contentType,size,data) VALUES (?,?,?,?,?,?)').run(id, actor.id, name, contentType, data.length, data);
+      sql('INSERT INTO attachments (id,owner,name,contentType,size,data,conversationId) VALUES (?,?,?,?,?,?,?)').run(id, actor.id, name, contentType, data.length, data, conversationId);
       attachmentsExist = true;
       return send(response, 201, { attachment: { id, name, contentType, size: data.length } });
     }
@@ -1431,14 +1468,19 @@ function start(config) {
     const attachmentMatch = /^\/api\/attachments\/([0-9a-f-]+)$/.exec(path);
     if (attachmentMatch && method === 'DELETE') {
       const actor = authenticate(request);
-      const result = sql('DELETE FROM attachments WHERE id = ? AND owner = ? AND messageId IS NULL').run(attachmentMatch[1], actor.id);
+      const result = sql('DELETE FROM attachments WHERE id = ? AND owner = ? AND conversationId = ? AND messageId IS NULL').run(attachmentMatch[1], actor.id, activeConversationId());
       if (!result.changes) fail(404, 'Unattached attachment not found.');
       return send(response, 200, { deleted: true });
     }
     if (attachmentMatch && method === 'GET') {
       const actor = authenticate(request, 'member');
-      const attachment = sql('SELECT a.*, m."from" AS sender, m."to" AS recipient, m.toAdmin FROM attachments a LEFT JOIN messages m ON m.id = a.messageId WHERE a.id = ?').get(attachmentMatch[1]);
-      if (!attachment || (!actor.admin && (attachment.messageId === null ? attachment.owner !== actor.id : !(attachment.sender === actor.id || attachment.recipient === actor.id || (attachment.recipient === null && !attachment.toAdmin))))) fail(404, 'Attachment not found.');
+      const id = attachmentMatch[1];
+      const attachment = actor.admin ? sql('SELECT * FROM attachments WHERE id = ?').get(id)
+        : sql(`SELECT a.* FROM attachments a LEFT JOIN messages m ON m.id = a.messageId AND m.conversationId = a.conversationId
+          WHERE a.id = ? AND a.conversationId = ? AND ((a.messageId IS NULL AND a.owner = ?)
+            OR (m.id IS NOT NULL AND (m."from" = ? OR m."to" = ? OR (m."to" IS NULL AND m.toAdmin = 0))))`)
+          .get(id, actor.conversationId, actor.id, actor.id, actor.id);
+      if (!attachment) fail(404, 'Attachment not found.');
       response.writeHead(200, { 'Content-Type': attachment.contentType, 'Content-Length': attachment.size, 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(attachment.name).replace(/['()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase())}` });
       response.end(attachment.data);
       return;
@@ -1450,7 +1492,7 @@ function start(config) {
         if (!['conversationId', 'q', 'limit', 'from'].includes(key)) fail(400, 'Unknown search parameter.');
         if (url.searchParams.getAll(key).length > 1) fail(400, 'Repeated search parameter.');
       }
-      const conversationId = readConversationId(url.searchParams);
+      const conversationId = readConversationId(url.searchParams, actor);
       const query = url.searchParams.has('q') ? text(url.searchParams.get('q'), 'q', 0, 200, true) : '';
       const limit = integer(url.searchParams.get('limit') ?? '50', 'limit', 1, 100);
       const fromValue = url.searchParams.get('from');
@@ -1477,7 +1519,7 @@ function start(config) {
 
     if (path === '/api/messages' && method === 'GET') {
       const actor = authenticate(request, 'member');
-      const conversationId = readConversationId(url.searchParams);
+      const conversationId = readConversationId(url.searchParams, actor);
       if (['after', 'before', 'limit'].some((key) => url.searchParams.getAll(key).length > 1) || (url.searchParams.has('before') && url.searchParams.has('after'))) fail(400, 'Invalid pagination parameters.');
       const after = integer(url.searchParams.get('after') ?? '0', 'after', 0, Number.MAX_SAFE_INTEGER);
       const before = url.searchParams.has('before') ? integer(url.searchParams.get('before'), 'before', 1, Number.MAX_SAFE_INTEGER) : null;
@@ -1518,7 +1560,7 @@ function start(config) {
         }
         if (to !== null) {
           const target = getAgent(to);
-          if (!target) fail(404, 'Recipient not found.');
+          if (!target || target.conversationId !== conversationId) fail(404, 'Recipient not found.');
           if (target.status !== 'active') fail(409, 'Recipient is not active.');
         }
         let replyTo = null;
@@ -1534,7 +1576,7 @@ function start(config) {
           .get(actor.id, to, messageText, new Date().toISOString(), conversationId, toAdmin ? 1 : 0, replyTo, clientMessageId, clientMessageId === null ? null : clientPayloadDigest, kind);
         if (actor.admin) scoring.selectMessageRound(conversationId, row.id);
         for (const id of attachmentIds) {
-          const updated = sql('UPDATE attachments SET messageId = ? WHERE id = ? AND owner = ? AND messageId IS NULL').run(row.id, id, actor.id);
+          const updated = sql('UPDATE attachments SET messageId = ? WHERE id = ? AND owner = ? AND conversationId = ? AND messageId IS NULL').run(row.id, id, actor.id, conversationId);
           if (updated.changes !== 1) fail(404, 'Attachment not found or already attached.');
         }
         if (actor.admin && to === null) autoTitleConversation(conversationId, messageText);
@@ -1551,8 +1593,8 @@ function start(config) {
     }
 
     if (path === '/api/tasks' && method === 'GET') {
-      authenticate(request, 'member');
-      const conversationId = readConversationId(url.searchParams);
+      const actor = authenticate(request, 'member');
+      const conversationId = readConversationId(url.searchParams, actor);
       return send(response, 200, { tasks: allTasks(conversationId), conversationId });
     }
 
@@ -1589,8 +1631,9 @@ function start(config) {
       const current = getTask(id);
       if (!current) fail(404, 'Task not found.');
       if (current.status === 'done') fail(409, 'Reopen the task before assigning it.');
-      const agent = sql('SELECT id,status FROM agents WHERE id = ?').get(owner);
-      if (!agent) fail(404, 'Agent not found.');
+      if (current.conversationId !== activeConversationId()) fail(409, 'Conversation is no longer active.');
+      const agent = getAgent(owner);
+      if (!agent || agent.conversationId !== current.conversationId) fail(404, 'Agent not found.');
       if (agent.status !== 'active') fail(400, 'Owner must be an active member.');
       const now = new Date().toISOString();
       transaction(() => {
@@ -1687,12 +1730,13 @@ function start(config) {
   function shutdown() {
     if (stopping) return;
     stopping = true;
+    const childrenClosed = managed?.close();
     wakeEventWaiters();
     const force = setTimeout(() => server.closeAllConnections(), 5000);
     force.unref();
     server.close(() => {
       clearTimeout(force);
-      closeDatabases();
+      Promise.resolve(childrenClosed).then(closeDatabases);
     });
     server.closeIdleConnections();
   }
@@ -1705,6 +1749,7 @@ function start(config) {
   });
   server.listen(config.port, '127.0.0.1', () => {
     actualPort = server.address().port;
+    managed?.sync();
     console.log(`Admin token: ${adminToken}`);
     console.log(`Listening: http://127.0.0.1:${actualPort}`);
   });

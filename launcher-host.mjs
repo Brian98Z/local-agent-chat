@@ -1,6 +1,7 @@
 // The native launcher owns stdin. EOF means its parent disappeared.
 // Reuse the server's normal SIGINT shutdown path instead of killing SQLite mid-write.
-import './server.mjs';
+process.argv.push('--managed-sentinels');
+await import('./server.mjs');
 
 if (!process.exitCode) {
   let stopping = false;

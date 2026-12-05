@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
-const usage = 'node worker.mjs --prompt-file FILE --name NAME --model MODEL --identity KEY --url URL --omp IGNORED [--cwd DIR] [--models-yml FILE] [--provider NAME] [--max-chars N] [--max-messages N] [--api-timeout MS] [--chat-timeout MS]';
+const usage = 'node worker.mjs --prompt-file FILE --name NAME --model MODEL --identity KEY --url URL --conversation ID --omp IGNORED [--cwd DIR] [--models-yml FILE] [--provider NAME] [--max-chars N] [--max-messages N] [--api-timeout MS] [--chat-timeout MS]';
 const argv = process.argv.slice(2);
 const options = {};
 for (let index = 0; index < argv.length; index += 1) {
@@ -20,6 +20,7 @@ for (let index = 0; index < argv.length; index += 1) {
 for (const required of ['prompt-file', 'name', 'identity', 'url']) {
   if (!options[required]) { console.error(usage); process.exit(2); }
 }
+if (options.conversation !== undefined && (!/^\d+$/.test(options.conversation) || Number(options.conversation) < 1)) { console.error(usage); process.exit(2); }
 let chatUrl;
 try { chatUrl = new URL(options.url); } catch { console.error('worker: --url must be http://127.0.0.1:PORT'); process.exit(2); }
 if (chatUrl.protocol !== 'http:' || chatUrl.hostname !== '127.0.0.1' || chatUrl.username || chatUrl.password || chatUrl.pathname !== '/' || chatUrl.search || chatUrl.hash) {
@@ -89,9 +90,14 @@ async function apiGet(path) {
   return JSON.parse(body);
 }
 async function readTool(tool, args = {}) {
+  if (options.conversation !== undefined && tool === 'chat_read' && String(args.conversationId) !== String(options.conversation)) return { messages: [], cursor: args.after ?? 0 };
   if (!activityToken) return callTool(tool, args);
   if (tool === 'chat_agents') return apiGet('/api/agents');
-  if (tool === 'chat_conversations') return apiGet('/api/conversations');
+  if (tool === 'chat_conversations') {
+    const result = await apiGet('/api/conversations');
+    if (options.conversation === undefined) return result;
+    return { ...result, conversations: (result.conversations || []).filter((row) => String(row.id) === String(options.conversation)) };
+  }
   if (tool === 'chat_read') return apiGet(`/api/messages?conversationId=${encodeURIComponent(args.conversationId)}&after=${args.after ?? 0}&limit=${args.limit ?? 200}`);
   return callTool(tool, args);
 }
@@ -104,6 +110,7 @@ async function readProvider() {
   let current = null;
   let currentModel = null;
   let inModels = false;
+  let inDiscovery = false;
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.replace(/\s+$/, '');
     const providerMatch = /^ {2}([A-Za-z0-9._-]+):\s*$/.exec(line);
@@ -112,9 +119,12 @@ async function readProvider() {
       providers.set(current.name, current);
       currentModel = null;
       inModels = false;
+      inDiscovery = false;
       continue;
     }
     if (!current) continue;
+    if (/^ {4}\S/.test(line)) inDiscovery = /^ {4}discovery:$/.test(line);
+    if (inDiscovery && /^ {6}type:\s*['"]?proxy['"]?$/.test(line)) current.discover = true;
     if (/^ {4}models:\s*$/.test(line)) { inModels = true; continue; }
     if (!inModels) {
       let match;
@@ -131,11 +141,23 @@ async function readProvider() {
   const norm = (value) => String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
   const wanted = norm(providerName);
   const usable = [...providers.values()].filter(provider => provider.baseUrl && provider.apiKey);
+  if (options.conversation !== undefined) {
+    const selected = usable.find(provider => provider.name === providerName);
+    if (!selected || !options.model.includes('/') || !modelId) throw new Error('指定的 provider/model 未配置。');
+    if (!selected.models.has(modelId)) {
+      if (!selected.discover) throw new Error('指定的模型不属于此提供方。');
+      const response = await fetch(selected.baseUrl.replace(/\/+$/, '') + '/models', {
+        headers: { Authorization: `Bearer ${selected.apiKey}` }, redirect: 'error', signal: AbortSignal.timeout(apiTimeout),
+      });
+      if (!response.ok || !(await response.json()).data?.some(model => model.id === modelId)) throw new Error('提供方模型列表中没有此模型。');
+    }
+    return selected;
+  }
   const selected = usable.find(provider => provider.name === providerName)
     || usable.find(provider => norm(provider.name) === wanted)
     || usable.find(provider => norm(provider.name).includes(wanted) || wanted.includes(norm(provider.name)))
     || (usable.length === 1 ? usable[0] : null);
-  if (!selected) throw new Error(`models.yml 未找到可用 provider（希望 ${providerName}；现有 ${[...providers.keys()].join(', ') || '无'}）`);
+  if (!selected) throw new Error('未找到可用的模型提供方。');
   return selected;
 }
 
@@ -164,6 +186,7 @@ let remaining = maxChars;
 // reaches later conversations, so fetching them would only waste requests and memory.
 let spent = 0;
 for (const conversation of conversations) {
+  if (options.conversation !== undefined && String(conversation.id) !== String(options.conversation)) continue;
   const rows = [];
   // latestMessageId is the newest message visible to this member at list time.
   // 0 means nothing visible: reading it would only produce an empty page.
@@ -269,7 +292,7 @@ clearInterval(activityKeepAlive);
 const text = await response.text();
 if (!response.ok) {
   await reportActivity('idle');
-  console.error(`worker: 模型接口 HTTP ${response.status}：${text.slice(0, 400)}`);
+  console.error(`worker: 模型接口 HTTP ${response.status}`);
   process.exit(1);
 }
 let payload;
