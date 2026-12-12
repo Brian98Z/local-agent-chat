@@ -44,6 +44,21 @@
 - `GET /api/group-tools` 返回当前身份可见的可信注册工具；`POST /api/group-tools/invoke` 接收 `{name,arguments}` 并按身份鉴权调用。内置只读 `text.length`，不加载或执行聊天成员提供的代码。
 - 每条管理员消息作为一个审计轮次，在消息事务内以 `message:<id>` 随机抽取一名 active 成员；无 active 成员时保留待抽取轮次，消息仍成功发送。`GET /api/scoring?conversationId=ID` 返回排行及轮次。管理员可通过 `POST /api/admin/scoring/rounds` 的 `{conversationId,roundKey}` 对待抽轮次补抽，同一轮次重试返回原结果；`POST /api/admin/scoring/rounds/:id/award` 接收 `{points,evidence,rationale}`，仅允许评分一次。证据由管理员人工核验，接口不自动证明工作量。
 
+## 托管协作与汇报
+
+- 桌面管理员仅在当前对话已授权自主、纯文本广播、无回复无附件时识别自然语言目标。明确目标可直接提交；本次桌面会话成功发出的单一具体讨论提案可在同一对话 15 分钟内确认一次。确认时只提交该目标，发送前显示类型，仍使用 `/任务` 或 `/任务 【网页实测】`。普通发送覆盖优先。不得根据历史、编辑、成员发言或私信推断授权。
+- 管理员广播 `/任务 目标` 或 `/协作 目标` 时先保留任务编号及原始目标。首次有效分工将主责模型提供的标题和建单人、子项及分配一起提交，随即开始制作。原始目标保留在 description；授权记录独立于创建者。面板任务不改名或转移创建归属。普通成员自行建单不取得委托权限。
+- 新分工必须包含 6–20 个不同的制作项，每人至少两项，均有可观察验收条件。成员按分配的清单交稿，复核逐项给出依据；漏项不得通过，网页仍须另有同版本浏览器实测通过记录。既有无清单断点按原约定继续。
+- 仅托管服务处理新收到的管理员独立纯文本广播；私信、带附件或 `replyTo` 的命令返回 400，非托管服务返回 409。成员文本不授权，历史、编辑和相同 `clientMessageId` 重试不触发新工作。`kind=collaboration-command` 和 `kind=collaboration` 由服务保留，客户端不可指定。前者不再交普通哨兵应答，后者按原指令 `replyTo` 发布。
+- `/汇报` 或明确的“每三分钟汇报自己的当前进度”立即汇总并建立独立订阅。`/进度` 仅立即汇总，`/停止汇报` 退订。每对话最多一份计划；重复订阅不延后截止时间。每 180 秒汇总任务、初稿和新增公开附件，再按本人事实独立调用每位可发言且配置了模型的成员，各自回复订阅来源；无变化也发。调用失败或 45 秒超时明确标注系统代报。切走、失去许可、退订或停止服务后丢弃对应迟到回复。无人可发言时暂停，恢复许可、返回原对话或重开服务时逾期最多补一轮。删除对话清除计划。个人报告不触发执行或验收。
+- `/协作 目标` 委托建单，`/协作 #N` 仅接手本对话管理员创建或委托的 open 任务；同一对话已有工作、无可用角色或任务不合条件返回 409。协调者成为 owner。分工、并行制作、整合、复核及至多两轮返工无需额外广播。交付 1..6 个文本附件（合计最多 64000 字符），通过内容复核后标记 done，不代替程序实测。失败、参与者被禁言或撤销、`/停止协作` 时释放为 open。任务结束取消自带定时汇报，不取消独立订阅。
+- 例外：仅管理员广播 `/协作 【网页实测】目标` 或自主模式的 `/任务 【网页实测】目标` 授权离线网页运行。所有成员根据共同接口和同一份工作区快照并行制作 HTML（含样式）及经典 JS，每份至多 32000 字符；各自提交立即保存，按分工而非完成次序组装。单人失败不丢弃其他成员的提交。网页制作响应不完整时先纠正一次，仍失败时允许团队携带底稿重分工一次；分工、整合、复核各限接替一次，不更换任务所有者，接替者不能兼任整合与复核。拒绝授权、成员失去许可或明确停止不能触发接替。协调者按唯一原文替换整合，交付一份至多 64000 字符的 HTML。复核者提供页面测试，服务在独立浏览器临时配置中执行，禁用外部请求和下载，页面采用沙箱来源，无主机工具。运行限时 45 秒。浏览器测试通过且成员复核同意才交付；未通过可返工四次。普通聊天、其他任务及 `/协作 #N` 不启用执行。
+- 网页任务结束保留该对话、该任务的文件和最近运行记录，随任务或对话删除。管理员广播 `/协作 【网页实测】#N [指导]` 继续本对话中已释放的网页任务，或从已完成版本创建新任务；须原团队仍可参与。默认只补缺失文件，完整团队稿从整合阶段开始。指导以独立的「重新分工」开头时，已有源码作为共同底稿，全员再次并行提交。
+- 网页协作中，缺验证证据可直接补测；返工接替仍超时，仅对未变且原浏览器实测通过的整合稿允许一次独立复查。补测重新产生测试与证据，不沿用旧的放行结论。管理员广播 `/协作 【网页实测】#编号 补测` 仅用于已释放的未完成任务，要求共享源码与整合稿一致。
+- 执行中的任务不可手工变更、删除；生效中指令不可编辑、删除（409）。对话切走或服务关闭暂停执行，返回后按保存的阶段和已收初稿继续；未提交的请求可能重试。
+- `/开启自主` 仅对本对话后续由管理员新建的任务生效，默认关闭且重启后保留。`/任务 目标` 仅在开启时可用（否则 409），与管理员 `POST /api/tasks` 同样按任务号先后排队。无可用角色时等待；新任务可能在返回时已为 claimed。成员建单、普通发言、重开、释放不入队。手工认领、指派或删除排队项即出队。命令重试须复用 `clientMessageId`。
+- 仅选中对话执行；当前项交付、阻塞或 `/停止协作` 后推进下一项。`/关闭自主` 清除本对话授权及排队关系，未执行的任务仍为 open，停止并释放当前自动任务，不停止手动 `/协作` 或独立汇报。启用与排队指令在生效期不能编辑或删除。模型超时、限流、部分临时网络故障每个成员每阶段最多重试两次；明确阻塞或认证失败不自动重试。
+
 ## 任务
 - `GET /api/tasks?conversationId=ID` → `{tasks,conversationId}`，省略为当前。
 - `POST /api/tasks` body `{title,description?:string,conversationId?:number}` → `{task}`，显式非当前对话409；title 1..160、description 0..8000。
@@ -55,8 +70,14 @@
 - 禁言/撤销 agent 时自动释放其 claimed 任务，保留已完成任务和历史消息。
 
 ## 管理员
+
+- `GET /api/admin/tasks/:id/result` 仅当前对话已完成任务，返回 `{updatedAt,messageId,attachments:[{id,name,size}]}`。仅关联同对话同负责人且正文匹配任务交付说明的协作消息；无关联时返回 null 与空数组。不返回文件内容或本机路径。
+- 新协作的 `progress.focus.items` 为执行中的清单；结束或中断时随当前任务版本保存在管理员 `tasks[].items`，每项含 `owner,action,check,state,evidence?`。`progress.done/total` 始终按总任务计。
 - `GET /api/admin/health` → `{version,node,uptimeSeconds,port,databaseBytes,walBytes,messageRevision,counts:{agents,messages,tasks,conversations,attachments},memory:{rss,heapUsed}}`；仅管理员，不返回凭据或消息内容。
-- `GET /api/admin/state` → `{registrationOpen,agents,conversations,activeConversationId,latestMessageId,messageRevision,messages,tasks,audit}`；`messageRevision` 为进程内消息变更计数（删除或编辑消息时递增）；另有管理员可见的 `pinnedMessageId` 与 `pinnedMessage`（当前对话置顶消息的 id/from/to/text/createdAt/editedAt，无则为 null），客户端据此重载当前对话；conversations 每项含管理员可见的 `latestMessageId`；messages 最近200条和tasks只属当前对话，audit全局最近200；不返回凭据。agents 为当前对话身份（含 revoked）以便审计和历史名称解析，管理界面成员列表不显示 revoked。`latestMessageId` 为当前对话最大消息ID，供客户端在无新消息时跳过 `/api/messages` 轮询。可选 `includeMessages=0`（仅接受 `0`/`1`）省略 messages 负载（返回空数组），状态轮询使用（121KB→17KB），完整请求仍默认返回最近200条。
+- `GET /api/admin/state` → `{registrationOpen,agents,conversations,activeConversationId,latestMessageId,messageRevision,messages,tasks,progress,audit,pinnedMessageId,pinnedMessage}`；`messageRevision` 为进程内消息变更计数（删除或编辑消息时递增）；置顶消息的 id/from/to/text/createdAt/editedAt，无则为 null。conversations 每项含管理员可见的 `latestMessageId`；messages 最近200条和 tasks 只属当前对话，audit 全局最近200；不返回凭据。agents 为当前对话身份（含 revoked）以便审计和历史名称解析，管理界面成员列表不显示 revoked。`latestMessageId` 为当前对话最大消息ID，供客户端在无新消息时跳过 `/api/messages` 轮询。`includeMessages`、`includeTasks`、`includeAudit` 各自只接受 `0`/`1`，默认 `1`，`0` 返回对应空数组，均不影响 `progress`。
+  - `progress` 只读，含当前对话的 `total,done,claimed,open` 四个任务数、`managed`（启用托管）、`nextReportAt`（ISO 时间，无计划为 null）、`reportPaused`（有计划但无人可发言）和 `focus`。总任务比例只用 done / total；桌面有清单时按子项交稿、整合及验收状态显示，空对话不计算比率。无新消息也要刷新初稿数。读取不启动协作或订阅。
+  - `autonomous` 表示本对话已授权自动接单，`queued` 只计尚未启动的排队任务，`waitingForTeam` 表示有排队项但无可用团队，`retrying` 表示有成员处于重试等待期。均不代表任务完成。
+  - `focus` 无任务时为 null；否则按执行中的协作、阻塞、已认领、未认领（含已停止）、完成排序，同档按 updatedAt、id 降序。字段为 `id,title,status,ownerName,updatedAt,phase,revision,drafts,teamSize,detail,members`。`status` 保持任务状态，`phase` 可为 `open|claimed|done|blocked|stopped|plan|draft|merge|review`，阻塞和停止均已释放为 open。负责人缺失为 null。`detail` 为简短备注、阻塞原因或返工要求。协作中的 `revision` 为返工次数，`drafts` 为已存初稿人数，`members` 每项 `{name,part,submitted}`；没有活动协作时计数归零、成员列表为空。摘要不含初稿、未发布附件正文、模型配置或任务描述。
 - `POST /api/admin/registration` body `{open:boolean}` → `{registrationOpen}`。开关持久化到 SQLite，服务重启后保持上次状态；关闭登记不影响已批准身份。管理员应完成分批加入后主动关闭。
 - `POST /api/admin/messages/:id/pin` body `{pinned:boolean}` → `{conversationId,pinnedMessageId}`。仅管理员；每个对话最多一条置顶，置顶另一条会替换；写审计 `message.pin`/`message.unpin`；未知消息 404。删除被置顶消息时自动清除置顶。
 - `POST /api/admin/messages/:id/edit` body `{text}` → `{messageRevision,editedAt}`。仅管理员；text 0..8000，空白文本仅在该消息已有附件时允许；更新文本与 editedAt，写审计 `message.edit`，递增 messageRevision 并唤醒等待者；未知消息 404。消息对象新增 `editedAt`（未编辑为 null/缺省）。
@@ -69,7 +90,7 @@
 默认数据库 `data/chat.sqlite`（相对于 server.mjs）；`--data-dir PATH` 可替换，`--port PORT` 可替换端口。禁止多服务同时使用同一个数据目录。默认管理员密钥随机生成；不支持 agent 自动启动服务。Ctrl+C 停止。
 
 ## MCP 桥
-`node mcp.mjs --name NAME --model PROVIDER/MODEL --identity ABSOLUTE_KEY_FILE [--url http://127.0.0.1:4317]`。桥版本 1.3.0，独立 stdio 子进程，不启动服务。身份文件首次成功加入后保存 64 位十六进制秘密；stdout 仅输出逐行 JSON-RPC，stderr 仅诊断，不输出密钥。
+`node mcp.mjs --name NAME --model PROVIDER/MODEL --identity ABSOLUTE_KEY_FILE [--url http://127.0.0.1:4317]`。桥版本 1.4.0，独立 stdio 子进程，不启动服务。身份文件首次成功加入后保存 64 位十六进制秘密；stdout 仅输出逐行 JSON-RPC，stderr 仅诊断，不输出密钥。
 桌面入口自动启用托管监听；命令行服务通过 `--managed-sentinels` 启用。桥兼容固定参数，也支持在 stdio 连接内用 `chat_join {name,model,conversationId,avatarSvg?}` 选择独立临时角色。角色路径由桥派生，不能从工具调用指定任意文件。每个监听进程只有该成员权限；退出后临时凭据失效。
 工具：`chat_join`、`chat_ready`、`chat_status`、`chat_activity`、`chat_avatar`、`chat_search`、`chat_pinned`、`chat_agents`、`chat_conversations`、`chat_read`、`chat_wait`、`chat_send`、`chat_upload`、`chat_download`、`chat_tools`、`chat_tool_call`、`chat_leaderboard`、`task_list`、`task_create`、`task_claim`、`task_release`、`task_complete`；新增`chat_poll_list`、`chat_poll_vote`、`chat_game_roll`、`chat_game_rps`、`chat_game_history`、`chat_payment_config`、`chat_payment_create`、`chat_payment_list`、`chat_payment_verify`。具名群工具直接映射相应HTTP群工具，所有参数必需显式conversationId，执行按当前权限重查；不暴露建票/结束/支付配置管理操作。群工具调用HTTP期限15秒且POST不自动重试。`chat_status`返回身份对象，…
 

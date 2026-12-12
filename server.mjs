@@ -11,6 +11,7 @@ import { createGroupTools } from './group-tools.mjs';
 import { registerVoteGameTools } from './vote-game-tools.mjs';
 import { registerERC20Tools } from './erc20-tools.mjs';
 import { createManagedSentinels } from './managed-sentinels.mjs';
+import { collaborationCommand, createCollaboration } from './collaboration.mjs';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const JSON_HEADERS = { 'Content-Type': 'application/json; charset=utf-8' };
@@ -412,6 +413,14 @@ function start(config) {
       CREATE INDEX IF NOT EXISTS messages_conversation_broadcast ON messages(conversationId,id) WHERE "to" IS NULL AND toAdmin = 0;
       CREATE UNIQUE INDEX IF NOT EXISTS messages_client_id ON messages(conversationId,"from",clientMessageId) WHERE clientMessageId IS NOT NULL;
       CREATE INDEX IF NOT EXISTS tasks_conversation_id ON tasks(conversationId,id);
+      CREATE TABLE IF NOT EXISTS task_interruptions (
+        task INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        phase TEXT NOT NULL CHECK(phase IN ('blocked','stopped')),
+        reason TEXT NOT NULL
+      );
+      CREATE TRIGGER IF NOT EXISTS clear_task_interruption AFTER UPDATE OF status ON tasks
+        WHEN OLD.status='open' AND NEW.status!='open'
+        BEGIN DELETE FROM task_interruptions WHERE task=NEW.id; END;
       COMMIT;
     `);
   } catch {
@@ -487,11 +496,55 @@ function start(config) {
   const conversationsByIdCache = new Map();
   const knownConversations = new Set(sql('SELECT id FROM conversations').all().map((row) => row.id));
   const getTask = (id) => sql('SELECT * FROM tasks WHERE id = ?').get(id);
-  const allTasks = (conversationId) => {
-    let rows = tasksCache.get(conversationId);
-    if (!rows) { rows = sql('SELECT * FROM tasks WHERE conversationId = ? ORDER BY id').all(conversationId); tasksCache.set(conversationId, rows); }
-    return rows;
-  };
+  function taskCache(room) {
+    let cache = tasksCache.get(room);
+    if (!cache) tasksCache.set(room, cache = {});
+    return cache;
+  }
+  const allTasks = room => taskCache(room).rows ??= sql('SELECT * FROM tasks WHERE conversationId = ? ORDER BY id').all(room);
+
+  function adminTasks(room) {
+    if (!collaboration) return allTasks(room);
+    const cache = taskCache(room);
+    if (!cache.adminRows) {
+      const archived = new Map(sql(`SELECT t.id,b.items FROM tasks t JOIN task_breakdowns b ON b.task=t.id AND b.updatedAt=t.updatedAt
+        WHERE t.conversationId=? AND t.status IN ('done','open')`).all(room).map(r => [r.id, JSON.parse(r.items)]));
+      cache.adminRows = allTasks(room).map(t => archived.has(t.id) ? {...t, items: archived.get(t.id)} : t);
+    }
+    return cache.adminRows;
+  }
+  function taskProgress(room) {
+    const cache = taskCache(room);
+    // Keep descriptions out of light snapshots. A single draft can change without a task write or message.
+    const live = collaboration?.progress(room);
+    const activeId = live?.work?.id ?? null;
+    if (cache.activeId !== activeId) {
+      cache.counts = sql(`SELECT count(*) AS total, count(*) FILTER (WHERE status='done') AS done,
+        count(*) FILTER (WHERE status='claimed') AS claimed, count(*) FILTER (WHERE status='open') AS open
+        FROM tasks WHERE conversationId=?`).get(room);
+      cache.focus = sql(`SELECT t.id,t.title,t.status,t.owner,t.updatedAt,coalesce(i.phase,t.status) AS phase,
+        substr(coalesce(i.reason,t.note),1,240) AS detail
+        FROM tasks t LEFT JOIN task_interruptions i ON i.task=t.id WHERE t.conversationId=?
+        ORDER BY CASE WHEN t.id=? THEN 0 WHEN i.phase='blocked' THEN 1 WHEN t.status='claimed' THEN 2
+          WHEN t.status='open' THEN 3 ELSE 4 END, t.updatedAt DESC,t.id DESC LIMIT 1`).get(room, activeId);
+      cache.activeId = activeId;
+    }
+    let focus = null;
+    if (cache.focus) {
+      const { id, title, status, owner, updatedAt, phase, detail } = cache.focus;
+      const ownerName = owner === 'admin' ? '管理员' : owner ? roomAgents(room).find(a => a.id === owner)?.name ?? null : null;
+      const work = id === activeId ? live.work : null;
+      // Ordinary reassignments preserve the note, which can still describe a previous run.
+      const note = phase === status && /^【(阻塞|停止|交付|分工|进度|返工|复核)】/.test(detail) && status !== 'done' ? '' : detail;
+      focus = { id, title, status, ownerName, updatedAt, phase: work?.phase ?? phase, revision: work?.revision ?? 0,
+        drafts: work?.drafts ?? 0, teamSize: work?.members.length ?? 0, members: work?.members ?? [],
+        ...(work?.items.length ? { items: work.items } : {}),
+        detail: (work?.feedback ?? note).replace(/\s+/g, ' ').trim().slice(0, 240).toWellFormed() };
+    }
+    return { ...cache.counts, managed: Boolean(collaboration), nextReportAt: live?.nextReportAt ?? null,
+      reportPaused: live?.reportPaused ?? false, autonomous: live?.autonomous ?? false, queued: live?.queued ?? 0,
+      waitingForTeam: live?.waitingForTeam ?? false, retrying: live?.retrying ?? false, focus };
+  }
   const placeholdersFor = (size) => {
     let value = placeholderCache.get(size);
     if (!value) { value = Array.from({ length: size }, () => '?').join(','); placeholderCache.set(size, value); }
@@ -539,6 +592,16 @@ function start(config) {
   const managed = config.managedSentinels ? createManagedSentinels({ db, root: ROOT, dataDir: config.dataDir,
     getUrl: () => `http://127.0.0.1:${actualPort}` }) : null;
   let attachmentsExist = sql('SELECT EXISTS(SELECT 1 FROM attachments) AS present').get().present === 1;
+  const collaboration = managed ? createCollaboration({ sql, transaction, audit, getTask, roomAgents, activeConversationId, fail,
+    notify(mayHaveFiles) {
+      if (mayHaveFiles) attachmentsExist = true;
+      tasksCache.clear();
+      earliestCache.clear();
+      conversationsCache.clear();
+      conversationsByIdCache.clear();
+      wakeEventWaiters();
+    },
+  }) : null;
 
   function readConversationId(searchParams, actor) {
     if (searchParams.getAll('conversationId').length > 1) fail(400, 'Repeated conversationId parameter.');
@@ -738,7 +801,7 @@ function start(config) {
   }
   function withPresence(agent, now) {
     const last = heartbeats.get(agent.id);
-    const activity = currentActivity(agent.id, now);
+    const activity = collaboration?.activity(agent.id) ?? currentActivity(agent.id, now);
     const memberStatus = agent.status === 'active' || agent.status === 'paused';
     return {
       ...agent,
@@ -1038,6 +1101,7 @@ function start(config) {
         return getConversation(result.lastInsertRowid);
       });
       activeConversationIdValue = conversation.id;
+      collaboration?.sync();
       conversationsCache.clear();
       conversationsByIdCache.clear();
       knownConversations.add(conversation.id);
@@ -1080,6 +1144,7 @@ function start(config) {
         return current;
       });
       activeConversationIdValue = conversation.id;
+      collaboration?.sync();
       wakeEventWaiters();
       return send(response, 200, { conversation, activeConversationId: conversation.id });
     }
@@ -1147,8 +1212,23 @@ function start(config) {
       knownConversations.delete(id);
       avatarBytesCache.clear();
       managed?.sync();
+      collaboration?.sync();
       wakeEventWaiters();
       return send(response, 200, { ...result, conversations: allConversations({ admin: true }) });
+    }
+
+    const resultMatch = /^\/api\/admin\/tasks\/(\d+)\/result$/.exec(path);
+    if (resultMatch) {
+      authenticate(request, 'admin');
+      if (method !== 'GET') fail(405, 'Method not allowed.');
+      const task = getTask(Number(resultMatch[1]));
+      if (!task || task.conversationId !== activeConversationId() || task.status !== 'done') fail(404, 'Completed task not found.');
+      const message = task.note.startsWith(`【交付】任务 #${task.id} · `) && sql(`SELECT id FROM messages
+        WHERE conversationId=? AND "from"=? AND kind='collaboration' AND text=? ORDER BY id DESC LIMIT 1`)
+        .get(task.conversationId, task.owner, task.note);
+      const attachments = message ? sql(`SELECT id,name,size FROM attachments WHERE messageId=? AND conversationId=? AND owner=? ORDER BY rowid`)
+        .all(message.id, task.conversationId, task.owner) : [];
+      return send(response, 200, { updatedAt: task.updatedAt, messageId: message?.id ?? null, attachments });
     }
 
     if (path === '/api/admin/state' && method === 'GET') {
@@ -1179,7 +1259,8 @@ function start(config) {
         pinnedMessage,
         agents: roomAgents(conversationId).map((agent) => withPresence(agent, now)),
         messages: includeMessages ? withAttachments(sql(`${messageProjection} WHERE conversationId = ? ORDER BY id DESC LIMIT 200`).all(conversationId).reverse()) : [],
-        tasks: includeTasks ? allTasks(conversationId) : [],
+        tasks: includeTasks ? adminTasks(conversationId) : [],
+        progress: taskProgress(conversationId),
         audit: includeAudit ? (auditCache ?? (auditCache = sql('SELECT * FROM audit ORDER BY id DESC LIMIT 200').all().reverse())) : [],
       });
     }
@@ -1249,6 +1330,7 @@ function start(config) {
       });
       invalidateRoster();
       managed?.sync();
+      collaboration?.sync();
       tasksCache.clear();
       wakeEventWaiters();
       return send(response, 200, { action: body.action, updated: result.updated });
@@ -1289,6 +1371,7 @@ function start(config) {
       const messageId = integer(messageEditMatch[1], 'message id', 1, Number.MAX_SAFE_INTEGER);
       const messageText = text(body.text, 'text', 0, 8000);
       if (!sql('SELECT id FROM messages WHERE id = ?').get(messageId)) fail(404, 'Message not found.');
+      collaboration?.guardSource(messageId);
       if (!messageText.trim() && !sql('SELECT COUNT(*) AS count FROM attachments WHERE messageId = ?').get(messageId).count) fail(400, 'A message must contain text or an attachment.');
       const now = new Date().toISOString();
       transaction(() => {
@@ -1307,6 +1390,7 @@ function start(config) {
       fields(body, []);
       const messageId = integer(messageDeleteMatch[1], 'message id', 1, Number.MAX_SAFE_INTEGER);
       if (!sql('SELECT id FROM messages WHERE id = ?').get(messageId)) fail(404, 'Message not found.');
+      collaboration?.guardSource(messageId);
       transaction(() => {
         sql('UPDATE conversations SET pinnedMessageId = NULL WHERE pinnedMessageId = ?').run(messageId);
         sql('DELETE FROM messages WHERE id = ?').run(messageId);
@@ -1343,6 +1427,7 @@ function start(config) {
       });
       invalidateRoster();
       managed?.sync();
+      collaboration?.sync();
       tasksCache.clear();
       wakeEventWaiters();
       return send(response, 200, { agent });
@@ -1539,7 +1624,12 @@ function start(config) {
       if (!Array.isArray(attachmentIds) || attachmentIds.length > 10 || attachmentIds.some((id) => typeof id !== 'string' || !AGENT_ID_PATTERN.test(id)) || new Set(attachmentIds).size !== attachmentIds.length) fail(400, 'Invalid attachmentIds.');
       if (!messageText.trim() && !attachmentIds.length) fail(400, 'A message must contain text or an attachment.');
       const clientMessageId = body.clientMessageId === undefined ? null : text(body.clientMessageId, 'clientMessageId', 1, 128);
-      const kind = body.kind === undefined ? 'message' : text(body.kind, 'kind', 1, 64);
+      const command = actor.admin && collaborationCommand(messageText);
+      if (command && !collaboration) fail(409, '协作需要桌面服务或 --managed-sentinels。');
+      if (command && (body.to != null || attachmentIds.length || body.replyTo != null)) fail(400, '请使用独立的纯文本广播启动或停止协作。');
+      const requestedKind = body.kind === undefined ? 'message' : text(body.kind, 'kind', 1, 64);
+      if (['collaboration', 'collaboration-command'].includes(requestedKind)) fail(400, 'Reserved message kind.');
+      const kind = command ? 'collaboration-command' : requestedKind;
       if (body.replyTo !== undefined && body.replyTo !== null && (!Number.isSafeInteger(body.replyTo) || body.replyTo < 1)) fail(400, 'Invalid replyTo.');
       const toAdmin = body.to === 'admin';
       if (toAdmin && actor.admin) fail(400, 'Administrator cannot send a message to itself.');
@@ -1579,10 +1669,15 @@ function start(config) {
           const updated = sql('UPDATE attachments SET messageId = ? WHERE id = ? AND owner = ? AND conversationId = ? AND messageId IS NULL').run(row.id, id, actor.id, conversationId);
           if (updated.changes !== 1) fail(404, 'Attachment not found or already attached.');
         }
-        if (actor.admin && to === null) autoTitleConversation(conversationId, messageText);
+        if (actor.admin && to === null && !command) autoTitleConversation(conversationId, messageText);
+        if (command) collaboration.command(row, command);
         if (!messageText.includes('@') && attachmentIds.length === 0) return { ...row, mentions: [], attachments: [] };
         return withAttachments([row], attachmentIds.length === 0)[0];
       });
+      if (command) {
+        tasksCache.clear();
+        collaboration.sync();
+      }
       // A new message can turn an empty conversation (or a member with no visible messages)
       // into one with an earliest id; invalidation must include inserts, not just deletions.
       earliestCache.clear();
@@ -1606,18 +1701,23 @@ function start(config) {
       const title = text(body.title, 'title', 1, 160, true);
       const description = body.description === undefined ? '' : text(body.description, 'description', 0, 8000);
       const now = new Date().toISOString();
+      let queued = false;
       const task = transaction(() => {
-        const conversationId = writeConversationId(body);
+        const conversationId = writeConversationId(body, actor);
         const result = sql("INSERT INTO tasks (title,description,status,owner,createdBy,createdAt,updatedAt,note,conversationId) VALUES (?,?,'open',NULL,?,?,?,'',?)").run(title, description, actor.id, now, now, conversationId);
         audit(actor.id, 'task.create', result.lastInsertRowid, now);
         const row = getTask(result.lastInsertRowid);
-        if (actor.admin) autoTitleConversation(conversationId, title);
+        if (actor.admin) {
+          autoTitleConversation(conversationId, title);
+          queued = collaboration?.enqueue(conversationId, row.id);
+        }
         return row;
       });
       tasksCache.clear();
       conversationsCache.clear();
       conversationsByIdCache.clear();
-      return send(response, 201, { task });
+      if (queued) collaboration.sync();
+      return send(response, 201, { task: queued ? getTask(task.id) : task });
     }
 
     const adminTaskAssignMatch = /^\/api\/admin\/tasks\/(\d+)\/assign$/.exec(path);
@@ -1627,6 +1727,7 @@ function start(config) {
       authenticate(request, 'admin');
       fields(body, ['owner'], ['owner']);
       const id = integer(adminTaskAssignMatch[1], 'task id', 1, Number.MAX_SAFE_INTEGER);
+      collaboration?.guardTask(id);
       const owner = agentId(body.owner);
       const current = getTask(id);
       if (!current) fail(404, 'Task not found.');
@@ -1651,6 +1752,7 @@ function start(config) {
       authenticate(request, 'admin');
       fields(body, []);
       const id = integer(adminTaskDeleteMatch[1], 'task id', 1, Number.MAX_SAFE_INTEGER);
+      collaboration?.guardTask(id);
       if (!getTask(id)) fail(404, 'Task not found.');
       transaction(() => {
         sql('DELETE FROM tasks WHERE id = ?').run(id);
@@ -1674,6 +1776,7 @@ function start(config) {
         const current = getTask(id);
         if (!current) fail(404, 'Task not found.');
         if (current.conversationId !== writeConversationId(body)) fail(409, 'Task conversation is no longer active.');
+        collaboration?.guardTask(id);
         let status;
         let owner;
         if (body.action === 'claim') {
@@ -1730,6 +1833,7 @@ function start(config) {
   function shutdown() {
     if (stopping) return;
     stopping = true;
+    collaboration?.stop();
     const childrenClosed = managed?.close();
     wakeEventWaiters();
     const force = setTimeout(() => server.closeAllConnections(), 5000);
@@ -1750,6 +1854,7 @@ function start(config) {
   server.listen(config.port, '127.0.0.1', () => {
     actualPort = server.address().port;
     managed?.sync();
+    collaboration?.sync();
     console.log(`Admin token: ${adminToken}`);
     console.log(`Listening: http://127.0.0.1:${actualPort}`);
   });

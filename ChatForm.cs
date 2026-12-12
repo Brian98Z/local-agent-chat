@@ -9,6 +9,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -67,15 +68,28 @@ internal sealed class ChatForm : Form
     private ToolTip memberToolTip;
     private List<AgentData> currentVisibleAgents = new List<AgentData>();
     private Button attachmentButton;
-    private Label attachmentLabel;
+    private ShortcutLabel attachmentLabel;
     private ToolTip attachmentToolTip;
     private Button clearAttachmentButton;
-    private Label pinnedLeaderboard;
-    private bool loadingLeaderboard;
-    private DateTime nextLeaderboardRefresh = DateTime.MinValue;
-    private readonly StringBuilder transcript = new StringBuilder();
+    private Button tasksButton, resultsButton;
+    private bool autoDispatch, hasResults;
+    private sealed class Discussion
+    {
+        public long Room, MessageId;
+        public string Goal;
+        public readonly Stopwatch Age = Stopwatch.StartNew();
+    }
+    private Discussion discussion;
+    private long newestTaskId;
+    private Label progressCount, progressTitle, progressSummary, progressReport;
+    private Panel progressTrack;
+    private long progressTotal, progressDone;
+    private Dictionary<string, object> focusTask;
+    private bool managedTask, taskSnapshotReady;
+    private string fullSummary, compactSummary, queueSummary;
+    private int unreadBelow;
     private readonly Color ink = Color.FromArgb(27, 43, 62);
-    private readonly Color muted = Color.FromArgb(116, 131, 148);
+    private readonly Color muted = Color.FromArgb(86, 105, 124);
     private readonly Color green = Color.FromArgb(0, 139, 132);
     private ListView auditList, conversationList, searchResults;
     private TextBox auditFilter;
@@ -92,7 +106,8 @@ internal sealed class ChatForm : Form
     private TextBox taskDescriptionInput;
     private TextBox taskNoteInput;
     private Label taskDialogTitle;
-    private Label taskDetail;
+    private TextBox taskDetail;
+    private Button taskCreateButton;
     private Button taskClaimButton, taskReleaseButton, taskCompleteButton, taskReopenButton, taskAssignButton, taskDeleteButton;
     private long taskDialogConversationId;
     private readonly Dictionary<long, Dictionary<string, object>> taskRowsById = new Dictionary<long, Dictionary<string, object>>();
@@ -102,10 +117,12 @@ internal sealed class ChatForm : Form
     private Label memberEmpty;
     private Button registrationButton, sendButton, newConversationButton;
     private ComboBox recipientBox;
+    private Button commandButton, jumpLatest;
+    private TableLayoutPanel chatLayout;
     private TextBox messageInput;
     private HistoryPanel messageHistory;
     private Label groupTitle, groupSubtitle, memberSummary, memberHeading, auditEmpty, statusLabel, errorLabel, connectionLabel;
-    private Button bulkApproveButton, bulkRevokeButton;
+    private ToolStripMenuItem bulkApproveButton, bulkRevokeButton;
     private readonly Dictionary<string, MemberRow> memberRows = new Dictionary<string, MemberRow>();
     private MemberWheelFilter memberWheelFilter;
     private int memberScrollOffset, memberContentHeight;
@@ -118,7 +135,7 @@ internal sealed class ChatForm : Form
     private long cursor, activeConversationId;
     private int messageCount, conversationCount;
     private bool browsingHistory, loadingHistory;
-    private Button olderHistoryButton, newerHistoryButton;
+    private Button olderHistoryButton;
     private string recipientsSignature = "";
     private ListBox mentionList;
     private int mentionStart = -1;
@@ -241,12 +258,13 @@ internal sealed class ChatForm : Form
         if (handingOff || stopping) throw new InvalidOperationException("交接已开始。");
         if (!HandoffReady || String.IsNullOrWhiteSpace(requestId)) throw new InvalidOperationException("交接状态尚未就绪。");
         handingOff = true;
+        discussion = null;
         poll.Stop();
         Enabled = false;
         try
         {
             DateTime deadline = DateTime.UtcNow.AddSeconds(25);
-            while (mutating || syncing || loadingLeaderboard || loadingHistory || activeRequests != 0 || Application.OpenForms.Count > 1)
+            while (mutating || syncing || loadingHistory || activeRequests != 0 || Application.OpenForms.Count > 1)
             {
                 if (stopping || DateTime.UtcNow >= deadline) throw new InvalidOperationException("等待当前操作结束超时，已取消交接。");
                 await Task.Delay(100);
@@ -281,8 +299,10 @@ internal sealed class ChatForm : Form
         replacement.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
         HttpClient previous = client;
         client = replacement;
+        discussion = null;
         previous.Dispose();
         connected = false;
+        SetStatus("正在重新连接，进度待刷新", true);
         ResumeAfterHandoff();
         if (!stopping) poll.Start();
     }
@@ -298,7 +318,7 @@ internal sealed class ChatForm : Form
         Font = new Font("Microsoft YaHei UI", 9F);
         ForeColor = ink;
         BackColor = Color.White;
-        MinimumSize = new Size(1080, 700);
+        MinimumSize = new Size(880, 600);
         Size = new Size(1360, 860);
         StartPosition = FormStartPosition.CenterScreen;
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
@@ -382,7 +402,7 @@ internal sealed class ChatForm : Form
         BeginInvoke((MethodInvoker)delegate
         {
             paletteUpdatePending = false;
-            if (!IsDisposed && !Disposing) UpdateSystemPalette(this);
+            if (!IsDisposed && !Disposing) { UpdateSystemPalette(this); QueueMessageLayout(); }
         });
     }
 
@@ -430,13 +450,13 @@ internal sealed class ChatForm : Form
         return list;
     }
 
-    private Button MakeDangerButton(string name, string text)
+    private Button MenuButton(string name, string title, ContextMenuStrip menu)
     {
-        var button = Identify(new ModernButton(false, false, true), name, text);
-        button.Text = text;
-        button.AutoSize = false;
-        button.MinimumSize = Size.Empty;
-        button.Cursor = Cursors.Hand;
+        Button button = MakeToolbarButton(name, title, false, 68);
+        button.Anchor = AnchorStyles.Right;
+        button.Margin = Padding.Empty;
+        button.Click += delegate { menu.Show(button, new Point(button.Width, button.Height), ToolStripDropDownDirection.BelowLeft); };
+        button.Disposed += delegate { menu.Dispose(); };
         return button;
     }
 
@@ -447,52 +467,44 @@ internal sealed class ChatForm : Form
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
         Controls.Add(root);
         root.Controls.Add(BuildMembers(), 0, 0);
         var main = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty };
-        main.RowStyles.Add(new RowStyle(SizeType.Absolute, 96));
+        main.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
         main.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        var heading = new TableLayoutPanel { Dock = DockStyle.Fill, BackColor = Color.White, Padding = new Padding(24, 10, 22, 8), ColumnCount = 2, RowCount = 2, Margin = Padding.Empty };
+        var heading = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18, 0, 18, 0), ColumnCount = 6, RowCount = 1, Margin = Padding.Empty };
         heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        heading.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 680));
+        for (int i = 1; i < heading.ColumnCount; i++) heading.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         heading.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        heading.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-        groupTitle = Identify(new Label { Text = "本地协作群", Dock = DockStyle.Fill, Font = new Font(Font.FontFamily, 16F, FontStyle.Bold), ForeColor = ink, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true }, "GroupTitle", "本地协作群");
-        groupSubtitle = new Label { Name = "GroupSubtitle", Text = "人工指令 · 实时协作", Dock = DockStyle.Fill, ForeColor = muted, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
-        connectionLabel = Identify(new Label { Text = "●  正在连接", Dock = DockStyle.Fill, ForeColor = muted, TextAlign = ContentAlignment.MiddleRight }, "ConnectionIndicator", "正在连接本机服务");
-        var headingActions = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty, Padding = Padding.Empty };
-        headingActions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        headingActions.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 96));
-        headingActions.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        var primaryActions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Margin = Padding.Empty, Padding = Padding.Empty };
-        var searchButton = MakeToolbarButton("SearchButton", "搜索", false, 80);
+        groupTitle = Identify(new Label { Text = "本地协作群", Dock = DockStyle.Fill, Font = new Font(Font.FontFamily, 14F, FontStyle.Bold), ForeColor = ink, TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false, AutoEllipsis = true }, "GroupTitle", "本地协作群");
+        groupSubtitle = new Label { Name = "GroupSubtitle", AutoSize = true, ForeColor = muted, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 14, 0) };
+        connectionLabel = Identify(new Label { Text = "●  正在连接", AutoSize = true, ForeColor = muted, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 14, 0) }, "ConnectionIndicator", "正在连接本机服务");
+        jumpLatest = MakeToolbarButton("LatestHistoryButton", "返回最新消息", true, 154);
+        jumpLatest.Visible = false;
+        jumpLatest.Anchor = AnchorStyles.Right;
+        jumpLatest.Click += async delegate
+        {
+            if (browsingHistory) await ShowHistoryPageAsync(true);
+            else { messageHistory.AutoScrollPosition = new Point(0, Int32.MaxValue); UpdateReadingStatus(); }
+        };
+        var searchButton = MakeToolbarButton("SearchButton", "搜索", false, 64);
+        searchButton.Anchor = AnchorStyles.Right;
         searchButton.Click += delegate { ShowSearchDialog(); };
-        var tasksButton = MakeToolbarButton("TasksButton", "任务", false, 80);
-        tasksButton.Click += async delegate { await ShowTasksDialogAsync(); };
-        var scoringButton = MakeToolbarButton("ScoringButton", "工作证明", false, 96);
-        scoringButton.Click += async delegate { await ShowScoringAsync(); await RefreshLeaderboardAsync(true); };
-        var auditButton = MakeToolbarButton("AuditToggle", "操作记录", false, 96);
-        auditButton.Click += delegate { ShowAuditDialog(); };
-        var docButton = MakeToolbarButton("McpDocButton", "接入文档", false, 96);
-        docButton.AccessibleName = "保存 MCP 接入文档";
-        docButton.Dock = DockStyle.Fill;
-        docButton.Margin = Padding.Empty;
-        docButton.Click += delegate { SaveConnectionDocument(); };
-        var healthButton = MakeToolbarButton("HealthButton", "状态", false, 72);
-        healthButton.Margin = Padding.Empty;
-        healthButton.Click += async delegate { await ShowHealthDialogAsync(); };
-        primaryActions.Controls.Add(searchButton);
-        primaryActions.Controls.Add(tasksButton);
-        primaryActions.Controls.Add(scoringButton);
-        primaryActions.Controls.Add(auditButton);
-        primaryActions.Controls.Add(healthButton);
-        headingActions.Controls.Add(primaryActions, 0, 0);
-        headingActions.Controls.Add(docButton, 1, 0);
+        var more = new ContextMenuStrip();
+        more.Items.Add("群工具", null, async delegate { await ShowGroupToolsAsync(); }).Name = "GroupToolsButton";
+        more.Items.Add("工作证明与积分排行", null, async delegate { await ShowScoringAsync(); }).Name = "ScoringButton";
+        more.Items.Add(new ToolStripSeparator());
+        more.Items.Add("操作记录", null, delegate { ShowAuditDialog(); }).Name = "AuditToggle";
+        more.Items.Add("服务状态", null, async delegate { await ShowHealthDialogAsync(); }).Name = "HealthButton";
+        more.Items.Add("保存 MCP 接入文档…", null, delegate { SaveConnectionDocument(); }).Name = "McpDocButton";
         heading.Controls.Add(groupTitle, 0, 0);
-        heading.Controls.Add(groupSubtitle, 0, 1);
-        heading.Controls.Add(connectionLabel, 1, 0);
-        heading.Controls.Add(headingActions, 1, 1);
+        heading.Controls.Add(groupSubtitle, 1, 0);
+        heading.Controls.Add(connectionLabel, 2, 0);
+        heading.Controls.Add(jumpLatest, 3, 0);
+        heading.Controls.Add(searchButton, 4, 0);
+        heading.Controls.Add(MenuButton("MoreButton", "更多", more), 5, 0);
+        heading.Resize += delegate { UpdateConversationSummary(); };
         main.Controls.Add(heading, 0, 0);
         var workspace = Identify(new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty }, "WorkspaceTabs", "群聊");
         workspace.Controls.Add(BuildChat());
@@ -506,12 +518,15 @@ internal sealed class ChatForm : Form
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55));
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         statusLabel = Identify(new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Text = "正在连接…", ForeColor = muted, AutoEllipsis = true }, "StatusLabel", "正在连接…");
-        var safety = new Label { Text = "同一系统账户不隔离 · 管理员可见私聊 · 不自动唤醒模型", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleRight, ForeColor = muted, AutoEllipsis = true };
+        var safety = new Label { Text = "同一系统账户不隔离 · 管理员可见定向消息", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleRight, ForeColor = muted, AutoEllipsis = true };
         safety.AccessibleName = safety.Text;
         footer.Controls.Add(statusLabel, 0, 0);
         footer.Controls.Add(safety, 1, 0);
         confirmUncertainButton = MakeButton("ConfirmUncertainButton", "核对未确认操作", false);
-        confirmUncertainButton.AutoSize = true;
+        confirmUncertainButton.Size = new Size(128, 28);
+        confirmUncertainButton.MinimumSize = Size.Empty;
+        confirmUncertainButton.Margin = Padding.Empty;
+        confirmUncertainButton.Visible = false;
         confirmUncertainButton.Enabled = false;
         confirmUncertainButton.Click += delegate
         {
@@ -522,7 +537,7 @@ internal sealed class ChatForm : Form
             uncertainOperation = false;
             if (errorLabel.Visible && errorLabel.Text.Contains("未确认成功")) errorLabel.Visible = false;
             restoredWarning = null;
-            confirmUncertainButton.Enabled = false;
+            confirmUncertainButton.Visible = confirmUncertainButton.Enabled = false;
             SetStatus("已人工确认未确认操作；不会自动重试。", false);
         };
         footer.Controls.Add(confirmUncertainButton, 2, 0);
@@ -532,17 +547,16 @@ internal sealed class ChatForm : Form
 
     private Control BuildMembers()
     {
-        var sidebar = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 10, Padding = new Padding(16, 16, 14, 12), BackColor = Color.FromArgb(245, 248, 251), Margin = Padding.Empty };
+        var sidebar = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 9, Padding = new Padding(16, 12, 14, 6), BackColor = Color.FromArgb(245, 248, 251), Margin = Padding.Empty };
         sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
         sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
-        sidebar.RowStyles.Add(new RowStyle(SizeType.Percent, 34));
+        sidebar.RowStyles.Add(new RowStyle(SizeType.Percent, 20));
         sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
         sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
         sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
-        sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
-        sidebar.RowStyles.Add(new RowStyle(SizeType.Percent, 66));
-        sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-        sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
+        sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+        sidebar.RowStyles.Add(new RowStyle(SizeType.Percent, 80));
+        sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
         var conversationActions = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 1, Margin = new Padding(0, 0, 0, 4) };
         conversationActions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         newConversationButton = MakeButton("NewConversationButton", "新建对话", true);
@@ -556,8 +570,8 @@ internal sealed class ChatForm : Form
         conversationList.HeaderStyle = ColumnHeaderStyle.None;
         conversationList.BackColor = Color.FromArgb(250, 252, 254);
         conversationList.Columns[0].Width = 250;
-        conversationList.Columns.Add("", Scaled(26));
-        conversationList.SmallImageList = new ImageList { ImageSize = new Size(1, Scaled(30)), ColorDepth = ColorDepth.Depth32Bit };
+        conversationList.Columns.Add("", Scaled(36));
+        conversationList.SmallImageList = new ImageList { ImageSize = new Size(1, Scaled(38)), ColorDepth = ColorDepth.Depth32Bit };
         conversationList.OwnerDraw = true;
         conversationList.DrawColumnHeader += delegate(object sender, DrawListViewColumnHeaderEventArgs args) { };
         conversationList.DrawItem += delegate(object sender, DrawListViewItemEventArgs args) { args.DrawDefault = false; };
@@ -567,20 +581,38 @@ internal sealed class ChatForm : Form
         conversationList.MouseLeave += delegate { if (hoverConversationIndex != -1) { hoverConversationIndex = -1; conversationList.Invalidate(); } conversationList.Cursor = Cursors.Default; };
         conversationList.MouseUp += ConversationMouseUp;
         conversationList.KeyDown += ConversationKeyDown;
-        conversationList.Resize += delegate { conversationList.Columns[0].Width = Math.Max(80, conversationList.ClientSize.Width - Scaled(26) - SystemInformation.VerticalScrollBarWidth); };
+        conversationList.ClientSizeChanged += delegate {
+            conversationList.Columns[0].Width = Math.Max(80, conversationList.ClientSize.Width - conversationList.Columns[1].Width - 1);
+        };
         sidebar.Controls.Add(conversationList, 0, 2);
         memberHeading = Identify(new Label { Text = "群成员", Font = new Font(Font.FontFamily, 10.5F, FontStyle.Bold), ForeColor = ink, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft }, "MemberHeading", "群成员");
-        sidebar.Controls.Add(memberHeading, 0, 3);
+        var memberHeader = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        var batch = new ContextMenuStrip();
+        bulkApproveButton = new ToolStripMenuItem("全部批准（立即生效）") { Name = "BulkApproveButton" };
+        bulkRevokeButton = new ToolStripMenuItem("全部撤销…") { Name = "BulkRevokeButton" };
+        batch.Items.Add(bulkApproveButton);
+        batch.Items.Add(bulkRevokeButton);
+        var manage = MenuButton("BulkMenuButton", "批量管理", batch);
+        manage.Width = 84;
+        manage.Dock = DockStyle.Right;
+        memberHeader.Controls.Add(memberHeading);
+        memberHeader.Controls.Add(manage);
+        sidebar.Controls.Add(memberHeader, 0, 3);
         registrationButton = MakeButton("RegistrationButton", "开启新成员登记", false);
         registrationButton.Dock = DockStyle.Fill;
         registrationButton.Margin = new Padding(0, 2, 0, 4);
         sidebar.Controls.Add(registrationButton, 0, 4);
         memberSummary = new Label { Text = "正在读取成员…", Dock = DockStyle.Fill, ForeColor = muted, Font = new Font(Font.FontFamily, 8.5F), TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
         sidebar.Controls.Add(memberSummary, 0, 5);
-        memberFilter = Identify(new TextBox { Dock = DockStyle.Fill, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(0, 0, 0, 6), AccessibleName = "筛选成员名、模型或状态" }, "MemberFilter", "筛选成员名、模型或状态");
+        var filterFrame = new InputFrame { Dock = DockStyle.Fill, Padding = new Padding(11, 0, 11, 0), Margin = new Padding(0, 2, 0, 8), BackColor = Color.White };
+        memberFilter = Identify(new HintBox("按名称、模型或状态筛选") { BorderStyle = BorderStyle.None, BackColor = filterFrame.BackColor, ForeColor = ink, Margin = Padding.Empty }, "MemberFilter", "筛选成员名、模型或状态");
         memberFilter.TextChanged += delegate { ApplyMemberFilter(); };
-        memberFilter.HandleCreated += delegate { SendMessage(memberFilter.Handle, 0x1501, (IntPtr)1, "筛选成员名 / 模型 / 状态"); };
-        sidebar.Controls.Add(memberFilter, 0, 6);
+        filterFrame.Controls.Add(memberFilter);
+        filterFrame.Layout += delegate {
+            Rectangle area = filterFrame.DisplayRectangle;
+            memberFilter.SetBounds(area.Left, Math.Max(0, (area.Height - memberFilter.Height) / 2), Math.Max(1, area.Width), memberFilter.Height);
+        };
+        sidebar.Controls.Add(filterFrame, 0, 6);
         var memberHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(245, 248, 251), Margin = new Padding(0, 2, 0, 8) };
         memberList = Identify(new BufferedPanel { Dock = DockStyle.Fill, AutoScroll = false, BackColor = Color.FromArgb(245, 248, 251), Margin = Padding.Empty }, "AgentList", "群成员列表");
         memberList.AccessibleRole = AccessibleRole.Pane;
@@ -595,40 +627,81 @@ internal sealed class ChatForm : Form
         memberEmpty.BringToFront();
         memberHost.Resize += delegate { LayoutMemberScrollbar(); };
         sidebar.Controls.Add(memberHost, 0, 7);
-        var bulkActions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Padding = new Padding(0, 4, 0, 0), Margin = Padding.Empty };
-        bulkApproveButton = MakeButton("BulkApproveButton", "全部批准", false);
-        bulkApproveButton.AutoSize = false;
-        bulkApproveButton.MinimumSize = Size.Empty;
-        bulkApproveButton.Size = new Size(118, 32);
-        bulkApproveButton.Margin = new Padding(0, 0, 8, 0);
-        bulkRevokeButton = MakeDangerButton("BulkRevokeButton", "全部撤销");
-        bulkRevokeButton.Size = new Size(118, 32);
-        bulkRevokeButton.Margin = new Padding(0, 0, 0, 0);
-        bulkActions.Controls.Add(bulkApproveButton);
-        bulkActions.Controls.Add(bulkRevokeButton);
-        sidebar.Controls.Add(bulkActions, 0, 8);
-        sidebar.Controls.Add(new Label { Text = "禁言可读不可发 · 批量操作立即生效 · 双击成员插入 @提及", Dock = DockStyle.Fill, ForeColor = muted, Font = new Font(Font.FontFamily, 8.5F), AutoEllipsis = true }, 0, 9);
+        sidebar.Controls.Add(new Label { Text = "双击成员插入 @提及 · 禁言后仍可阅读", Dock = DockStyle.Fill, ForeColor = muted, Font = new Font(Font.FontFamily, 8.5F), AutoEllipsis = true }, 0, 8);
         memberToolTip = new ToolTip();
         memberToolTip.SetToolTip(memberList, "双击成员可插入 @提及");
         return sidebar;
     }
 
+    private string conversationSummary;
+    private void UpdateConversationSummary()
+    {
+        string text = groupSubtitle.Parent.Width < Scaled(820) ? "#" + activeConversationId : conversationSummary;
+        if (activeConversationId > 0 && groupSubtitle.Text != text) groupSubtitle.Text = text;
+    }
+
+    private Control BuildProgress()
+    {
+        var board = Identify(new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 2, Margin = Padding.Empty,
+            Padding = new Padding(12, 3, 12, 4), BackColor = Color.FromArgb(232, 246, 243) }, "TaskProgress", "当前对话任务进度");
+        board.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 122));
+        board.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        board.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 86));
+        board.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 92));
+        board.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+        board.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        progressCount = Identify(new Label { Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft,
+            Font = new Font(Font, FontStyle.Bold), ForeColor = Color.FromArgb(4, 99, 88), Margin = Padding.Empty }, "ProgressCount", "完成任务数");
+        progressTrack = new BufferedPanel { Dock = DockStyle.Fill, Margin = new Padding(2, 6, 16, 9), Name = "ProgressTrack" };
+        progressTrack.Paint += delegate(object sender, PaintEventArgs e)
+        {
+            e.Graphics.Clear(HighContrast ? SystemColors.Window : Color.FromArgb(189, 222, 216));
+            if (progressDone > 0 && progressTotal > 0)
+                using (var brush = new SolidBrush(HighContrast ? SystemColors.Highlight : green))
+                    e.Graphics.FillRectangle(brush, 0, 0, Math.Max(1, (int)Math.Round(progressTrack.Width * (double)progressDone / progressTotal)), progressTrack.Height);
+        };
+        progressTitle = new Label { Name = "ProgressTitle", Dock = DockStyle.Fill, Font = new Font(Font.FontFamily, 10F, FontStyle.Bold),
+            UseMnemonic = false, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
+        progressSummary = new Label { Name = "ProgressSummary", Dock = DockStyle.Fill, UseMnemonic = false,
+            AutoEllipsis = true, ForeColor = Color.FromArgb(58, 88, 94), TextAlign = ContentAlignment.MiddleLeft };
+        progressReport = new Label { Name = "ProgressReport", Dock = DockStyle.Fill, Margin = Padding.Empty,
+            ForeColor = Color.FromArgb(58, 88, 94), TextAlign = ContentAlignment.MiddleRight };
+        progressSummary.Resize += delegate { UpdateProgressSummary(); };
+        resultsButton = MakeButton("ResultsButton", "查看成果", true);
+        resultsButton.MinimumSize = Size.Empty;
+        resultsButton.Margin = new Padding(6, 0, 0, 0);
+        resultsButton.Dock = DockStyle.Fill;
+        resultsButton.Click += delegate { ShowResults(); };
+        tasksButton = MakeToolbarButton("TasksButton", "任务详情", true, 86);
+        tasksButton.Margin = Padding.Empty;
+        tasksButton.Anchor = AnchorStyles.Right;
+        tasksButton.Click += delegate { ShowTasksDialog(); };
+        board.Controls.Add(progressCount, 0, 0);
+        board.Controls.Add(progressTrack, 0, 1);
+        board.Controls.Add(progressTitle, 1, 0);
+        board.Controls.Add(progressSummary, 1, 1);
+        board.Controls.Add(tasksButton, 2, 0);
+        board.Controls.Add(progressReport, 2, 1);
+        board.SetColumnSpan(progressReport, 2);
+        board.Controls.Add(resultsButton, 3, 0);
+        ClearTaskState();
+        return board;
+    }
+
     private Control BuildChat()
     {
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 4, ColumnCount = 1, Margin = Padding.Empty };
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+        chatLayout = layout;
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 210));
-        var collaboration = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 1, BackColor = Color.White, Padding = new Padding(20, 3, 10, 3) };
-        collaboration.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        collaboration.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        pinnedLeaderboard = Identify(new Label { Text = "积分排行：正在加载…", Dock = DockStyle.Fill, ForeColor = ink, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft }, "PinnedLeaderboard", "积分排行：正在加载");
-        collaboration.Controls.Add(pinnedLeaderboard, 0, 0);
-        layout.Controls.Add(collaboration, 0, 0);
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 98));
+        layout.Controls.Add(BuildProgress(), 0, 0);
         var historyHost = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Color.FromArgb(240, 244, 248) };
         messageHistory = Identify(new HistoryPanel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(240, 244, 248), AutoScroll = true, Margin = Padding.Empty }, "MessageHistory", "尚无消息，发送第一条消息开始协作。");
-        messageHistory.Resize += delegate { LayoutMessages(false); };
+        messageHistory.Resize += delegate { QueueMessageLayout(); };
+        messageHistory.Scroll += delegate { if (!layingOutMessages) UpdateReadingStatus(); };
+        messageHistory.MouseWheel += delegate { if (!layingOutMessages) UpdateReadingStatus(); };
         loadingOverlay = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(240, 244, 248), Visible = false };
         loadingLabel = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, ForeColor = muted, Font = new Font(Font.FontFamily, 11F, FontStyle.Bold), Text = "正在加载对话…" };
         loadingOverlay.Controls.Add(loadingLabel);
@@ -650,17 +723,19 @@ internal sealed class ChatForm : Form
         pinnedBar.Controls.Add(pinLayout);
         layout.Controls.Add(pinnedBar, 0, 1);
         layout.Controls.Add(historyHost, 0, 2);
-        var compose = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Padding = new Padding(24, 12, 24, 12), BackColor = Color.White, Margin = Padding.Empty };
-        compose.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
-        compose.RowStyles.Add(new RowStyle(SizeType.Absolute, 27));
+        var compose = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 3, Padding = new Padding(12, 4, 12, 6), BackColor = Color.White, Margin = Padding.Empty };
+        compose.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        compose.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 98));
+        compose.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
         compose.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         compose.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        compose.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-        var targetRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
-        targetRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 66));
+        var targetRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 5, RowCount = 1, Margin = new Padding(0, 0, 0, 4) };
+        targetRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 200));
+        targetRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         targetRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        targetRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        targetRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 90));
         targetRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        targetRow.Controls.Add(new Label { Text = "发送给", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, ForeColor = muted }, 0, 0);
         recipientBox = Identify(new RecipientComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.None, Anchor = AnchorStyles.Left | AnchorStyles.Top | AnchorStyles.Right, FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(246, 248, 251), ForeColor = ink, DropDownWidth = 480, DrawMode = DrawMode.OwnerDrawFixed }, "RecipientBox", "消息接收者");
         recipientBox.ItemHeight = Math.Max(18, recipientBox.Font.Height + 4);
         recipientBox.DrawItem += DrawRecipientItem;
@@ -673,11 +748,37 @@ internal sealed class ChatForm : Form
             Rectangle area = recipientFrame.DisplayRectangle;
             recipientBox.SetBounds(area.Left, area.Top, Math.Max(1, area.Width), recipientBox.PreferredHeight);
         };
-        targetRow.Controls.Add(recipientFrame, 1, 0);
+        targetRow.Controls.Add(recipientFrame, 0, 0);
         compose.Controls.Add(targetRow, 0, 0);
-        compose.Controls.Add(new Label { Text = "直接输入任务，广播或指定智能体；进度与结果在聊天中回复。", Dock = DockStyle.Fill, ForeColor = muted, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true }, 0, 1);
-        var inputFrame = new InputFrame { Dock = DockStyle.Fill, Padding = new Padding(10, 7, 10, 7), Margin = new Padding(0, 0, 0, 8), BackColor = Color.FromArgb(250, 252, 254) };
-        messageInput = Identify(new TextBox { Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.Vertical, MaxLength = 8000, Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, BackColor = inputFrame.BackColor, Font = new Font(Font.FontFamily, 10.5F), Margin = Padding.Empty }, "MessageInput", "消息内容");
+        compose.SetColumnSpan(targetRow, 2);
+        commandButton = MakeToolbarButton("CollaborationCommands", "发送方式", false, 88);
+        commandButton.Margin = new Padding(8, 0, 0, 0);
+        var commands = new ContextMenuStrip();
+        var chatOnly = commands.Items.Add("只发聊天（本条）", null, async delegate { await SendMessageAsync(""); });
+        var asTask = commands.Items.Add("作为任务发送", null, async delegate { await SendMessageAsync("/任务 "); });
+        var asWeb = commands.Items.Add("作为离线网页任务发送并实测", null, async delegate { await SendMessageAsync("/任务 【网页实测】"); });
+        commands.Opening += delegate {
+            bool available = sendButton.Enabled && CanDispatch() && !messageInput.Text.TrimStart().StartsWith("/");
+            chatOnly.Enabled = asTask.Enabled = asWeb.Enabled = available;
+        };
+        commands.Items.Add(new ToolStripSeparator());
+        AddCommand(commands, "/协作 ", "目标　开始协作，每 3 分钟汇报");
+        AddCommand(commands, "/协作 #", "任务编号　使用已有管理员任务（如 /协作 #1）");
+        AddCommand(commands, "/停止协作", "　只停止当前任务");
+        commands.Items.Add(new ToolStripSeparator());
+        AddCommand(commands, "/开启自主", "　授权自动执行本对话此后新建的管理员任务");
+        AddCommand(commands, "/任务 ", "目标　自主开启时提交目标排队");
+        AddCommand(commands, "/关闭自主", "　停止接单，释放当前自动任务并取消排队，保留手动协作");
+        commands.Items.Add(new ToolStripSeparator());
+        AddCommand(commands, "/进度", "　立即按成员汇报");
+        AddCommand(commands, "/汇报", "　每 3 分钟按成员汇报");
+        AddCommand(commands, "/停止汇报", "　关闭定时汇报");
+        commandButton.ContextMenuStrip = commands;
+        commandButton.Click += delegate { commands.Show(commandButton, new Point(0, 0), ToolStripDropDownDirection.AboveRight); };
+        commandButton.Disposed += delegate { commands.Dispose(); };
+        targetRow.Controls.Add(commandButton, 1, 0);
+        var inputFrame = new InputFrame { Dock = DockStyle.Fill, Padding = new Padding(10, 5, 10, 5), Margin = new Padding(0, 0, 8, 0), BackColor = Color.FromArgb(250, 252, 254) };
+        messageInput = Identify(new HintBox("输入消息，@ 提及成员") { Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.None, MaxLength = 8000, Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, BackColor = inputFrame.BackColor, ForeColor = ink, Font = new Font(Font.FontFamily, 9.5F), Margin = Padding.Empty }, "MessageInput", "消息内容");
         inputFrame.Controls.Add(messageInput);
         replyBar = new Panel { Dock = DockStyle.Fill, Height = 28, Visible = false, BackColor = Color.FromArgb(255, 247, 237), Margin = new Padding(0, 0, 0, 4) };
         var replyLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty, Padding = Padding.Empty };
@@ -691,44 +792,34 @@ internal sealed class ChatForm : Form
         replyLayout.Controls.Add(replyLabel, 0, 0);
         replyLayout.Controls.Add(replyCancelButton, 1, 0);
         replyBar.Controls.Add(replyLayout);
-        compose.Controls.Add(replyBar, 0, 2);
-        compose.Controls.Add(inputFrame, 0, 3);
-        var sendRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 5, RowCount = 1, Margin = Padding.Empty, Padding = Padding.Empty };
-        sendRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        sendRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        sendRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 88));
-        sendRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 96));
-        sendRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 96));
-        sendRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120));
-        attachmentLabel = new Label { Text = "回车发送 / Ctrl+回车换行", Dock = DockStyle.Fill, ForeColor = muted, TextAlign = ContentAlignment.MiddleLeft, Margin = Padding.Empty, AutoEllipsis = true };
-        attachmentLabel.Name = "AttachmentSummary";
+        compose.Controls.Add(replyBar, 0, 1);
+        compose.SetColumnSpan(replyBar, 2);
+        compose.Controls.Add(inputFrame, 0, 2);
+        attachmentLabel = new ShortcutLabel { Name = "AttachmentSummary", AutoSize = false, ForeColor = muted, TextAlign = ContentAlignment.MiddleRight, Margin = Padding.Empty, AutoEllipsis = true, UseMnemonic = false };
         attachmentToolTip = new ToolTip();
+        attachmentLabel.Resize += delegate { UpdateComposeHint(); };
         attachmentLabel.Click += delegate { ShowAttachmentNames(); };
         var attachmentMenu = new ContextMenuStrip();
         attachmentMenu.Items.Add("清除已选附件", null, delegate { ClearAttachments(); });
         attachmentLabel.ContextMenuStrip = attachmentMenu;
         attachmentLabel.AccessibleDescription = "右键可清除尚未上传的附件草稿";
-        sendRow.Controls.Add(attachmentLabel, 0, 0);
-        clearAttachmentButton = MakeToolbarButton("ClearAttachmentButton", "清除", false, 80);
-        clearAttachmentButton.Dock = DockStyle.Fill;
-        clearAttachmentButton.Margin = new Padding(0, 0, 8, 0);
+        var summaryHost = new Panel { Dock = DockStyle.Fill, Margin = new Padding(12, 0, 14, 0) };
+        summaryHost.Layout += delegate { attachmentLabel.Bounds = summaryHost.ClientRectangle; };
+        attachmentLabel.Font = new Font(Font.FontFamily, 8.5F);
+        summaryHost.Controls.Add(attachmentLabel);
+        targetRow.Controls.Add(summaryHost, 2, 0);
+        clearAttachmentButton = MakeToolbarButton("ClearAttachmentButton", "清除", false, 58);
         clearAttachmentButton.Click += delegate { ClearAttachments(); };
-        sendRow.Controls.Add(clearAttachmentButton, 1, 0);
-        attachmentButton = MakeToolbarButton("AttachmentButton", "附件", true, 88);
+        targetRow.Controls.Add(clearAttachmentButton, 3, 0);
+        attachmentButton = MakeToolbarButton("AttachmentButton", "附件", false, 90);
         attachmentButton.Dock = DockStyle.Fill;
-        attachmentButton.Margin = new Padding(0, 0, 8, 0);
-        sendRow.Controls.Add(attachmentButton, 2, 0);
-        var toolsButton = MakeToolbarButton("GroupToolsButton", "群工具", true, 88);
-        toolsButton.Dock = DockStyle.Fill;
-        toolsButton.Margin = new Padding(0, 0, 8, 0);
-        toolsButton.Click += async delegate { await ShowGroupToolsAsync(); };
-        sendRow.Controls.Add(toolsButton, 3, 0);
+        attachmentButton.Margin = Padding.Empty;
+        targetRow.Controls.Add(attachmentButton, 4, 0);
         sendButton = MakeButton("SendButton", "发送", true);
         sendButton.MinimumSize = Size.Empty;
         sendButton.Dock = DockStyle.Fill;
         sendButton.Margin = Padding.Empty;
-        sendRow.Controls.Add(sendButton, 4, 0);
-        compose.Controls.Add(sendRow, 0, 4);
+        compose.Controls.Add(sendButton, 1, 2);
         layout.Controls.Add(compose, 0, 3);
         return layout;
     }
@@ -1058,42 +1149,332 @@ internal sealed class ChatForm : Form
         }
     }
 
-    private async Task ShowTasksDialogAsync()
+    private static string TaskPhase(Dictionary<string, object> task)
     {
-        if (taskDialog != null && !taskDialog.IsDisposed) { taskDialog.Activate(); await LoadTasksAsync(); return; }
-        taskDialog = new Form { Name = "TasksDialog", Text = "协作任务", StartPosition = FormStartPosition.CenterParent, Size = new Size(880, 620), MinimumSize = new Size(680, 480), Font = Font, BackColor = Color.White, Padding = new Padding(16), ShowInTaskbar = false };
+        string phase = Value(task, "phase");
+        switch (phase)
+        {
+            case "blocked": return "阻塞";
+            case "stopped": return "已停止";
+            case "plan": return "分工中";
+            case "draft": return "制作中";
+            case "merge": return "整合中";
+            case "review": return "复核中";
+            default: return TaskStatusText(Value(task, "status"));
+        }
+    }
+
+    private void ClearTaskState()
+    {
+        discussion = null;
+        newestTaskId = 0;
+        taskSnapshotReady = managedTask = autoDispatch = hasResults = resultsButton.Enabled = false;
+        focusTask = null;
+        taskRowsById.Clear();
+        progressTrack.Visible = false;
+        progressCount.Text = progressCount.AccessibleName = "任务进度";
+        progressTitle.Text = "正在同步任务…";
+        fullSummary = compactSummary = queueSummary = progressSummary.Text = progressReport.Text = "";
+        tasksButton.Enabled = false;
+        if (taskDialog == null) return;
+        taskDialogConversationId = 0;
+        taskDialogTitle.Text = "正在切换对话…";
+        taskList.Items.Clear();
+        taskTitleInput.Clear();
+        taskDescriptionInput.Clear();
+        taskNoteInput.Clear();
+        UpdateTaskSelection();
+    }
+
+    private void UpdateProgressSummary()
+    {
+        progressSummary.Text = progressSummary.Width < Scaled(480) ? compactSummary : fullSummary;
+    }
+
+    // A single admin snapshot drives both views. A room switch clears the previous
+    // selection immediately; normal polling never navigates the user's task list.
+    private void RenderTaskState(Dictionary<string, object> state)
+    {
+        object raw;
+        var progress = state.TryGetValue("progress", out raw) ? raw as Dictionary<string, object> : null;
+        focusTask = progress != null && progress.TryGetValue("focus", out raw) ? raw as Dictionary<string, object> : null;
+        string currentPhase = focusTask == null ? "" : Value(focusTask, "phase");
+        managedTask = currentPhase == "plan" || currentPhase == "draft" || currentPhase == "merge" || currentPhase == "review";
+        taskRowsById.Clear();
+        long done = 0, total = 0, latestTask = 0;
+        foreach (var task in Rows(state, "tasks"))
+        {
+            if (Number(task, "conversationId") != activeConversationId) continue;
+            taskRowsById[Number(task, "id")] = task;
+            latestTask = Math.Max(latestTask, Number(task, "id"));
+            total++;
+            if (Value(task, "status") == "done") done++;
+        }
+        taskSnapshotReady = state.ContainsKey("tasks");
+        if (progress != null)
+        {
+            total = Number(progress, "total");
+            done = Number(progress, "done");
+        }
+        hasResults = done > 0;
+        Dictionary<string,object> breakdown = focusTask;
+        if (!managedTask && focusTask != null) taskRowsById.TryGetValue(Number(focusTask,"id"), out breakdown);
+        long milestones = 0, reached = 0;
+        if (breakdown != null) foreach (var item in Rows(breakdown, "items"))
+        {
+            milestones++;
+            string step = Value(item, "state");
+            if (step == "已交稿" || step == "上轮通过" || step == "已验收" || step == "已整合" || step == "已交付") reached++;
+        }
+        if (milestones > 0) { total = milestones; done = reached; }
+        if (total != progressTotal || done != progressDone)
+        {
+            progressTotal = total;
+            progressDone = done;
+            progressTrack.Invalidate();
+        }
+        bool waiting = progress != null && progress.TryGetValue("waitingForTeam", out raw) && true.Equals(raw);
+        // The queue count is room-wide. A manually opened task may also be in focus.
+        bool queuedFocus = waiting && currentPhase == "open" && Number(progress, "queued") == Number(progress, "open");
+        progressTrack.Visible = total > 0 && currentPhase != "plan" && !queuedFocus;
+        progressCount.Text = progressCount.AccessibleName = currentPhase == "plan" ? "拆分目标中" : queuedFocus ? "等待成员" : total == 0 ? "任务进度" :
+            (milestones > 0 ? (currentPhase == "done" ? "已验收  " : "子项进度  ") : "总任务  ") + done + " / " + total;
+        string report = "";
+        if (progress != null)
+        {
+            DateTimeOffset next;
+            report = progress.TryGetValue("reportPaused", out raw) && true.Equals(raw) ? "汇报已暂停" :
+                DateTimeOffset.TryParse(Value(progress, "nextReportAt"), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out next)
+                ? "下次汇报 " + next.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture) : "未开启定时汇报";
+        }
+        progressReport.Text = report;
+        bool autonomous = progress != null && progress.TryGetValue("autonomous", out raw) && true.Equals(raw);
+        autoDispatch = autonomous;
+        if (!autonomous || !taskSnapshotReady || newestTaskId != latestTask) discussion = null;
+        newestTaskId = latestTask;
+        bool retrying = progress != null && progress.TryGetValue("retrying", out raw) && true.Equals(raw);
+        queueSummary = autonomous ? "自主 · 排队 " + Number(progress, "queued") + (waiting ? " · 等待成员" : "") : "";
+        if (focusTask == null)
+        {
+            progressTitle.Text = total > 0 ? "当前对话任务" : taskSnapshotReady ? "暂无任务" : "暂无进度数据";
+            bool managed = progress != null && progress.TryGetValue("managed", out raw) && true.Equals(raw);
+            fullSummary = compactSummary = total > 0 ? "打开任务详情查看分工和备注" : managed ? "广播 /协作 目标，或手动建任务" : "在任务详情中创建任务";
+        }
+        else
+        {
+            string phase = Value(focusTask, "phase");
+            string title = (queuedFocus ? "已排队" : TaskPhase(focusTask)) + (retrying ? " · 重试中" : "");
+            long revision = Number(focusTask, "revision");
+            if (revision > 0) title += " · 第 " + revision + " 次返工";
+            string taskName = Snippet(Value(focusTask, "title"), 160);
+            if (taskName.StartsWith("【网页实测】", StringComparison.Ordinal)) taskName = taskName.Substring(6).TrimStart();
+            progressTitle.Text = "#" + Value(focusTask, "id") + "  " + title + "  ·  " + taskName;
+            if (!HighContrast) progressTitle.ForeColor = phase == "blocked" ? Color.FromArgb(155, 59, 26) : ink;
+            string detail = Snippet(Value(focusTask, "detail"), 160);
+            string owner = Value(focusTask, "ownerName");
+            string summary = owner == "" ? "" : "负责人 " + owner;
+            if (managedTask)
+            {
+                string drafts = milestones > 0 ? "交稿不代表验收 · 点任务详情看分工" : "正在分解目标";
+                summary = drafts + (summary == "" || drafts == "" ? "" : "   ·   ") + summary;
+            }
+            else if (phase == "blocked" || phase == "stopped") summary = detail == "" ? "查看任务详情" : detail;
+            else if (phase == "open") summary = "待认领 " + Number(progress, "open") + " 项   ·   可在任务详情中认领或指派";
+            else if (detail != "") summary += (summary == "" ? "" : "   ·   ") + detail;
+            else if (summary == "") summary = "已认领 " + Number(progress, "claimed") + " 项   ·   待认领 " + Number(progress, "open") + " 项";
+            compactSummary = phase == "open" ? "可在任务详情中认领或指派" : summary;
+            fullSummary = summary;
+            if (retrying && detail != "") compactSummary = fullSummary = detail;
+        }
+        if (autonomous)
+        {
+            if (waiting || focusTask == null) compactSummary = fullSummary = queueSummary;
+            else
+            {
+                compactSummary = queueSummary + " · " + compactSummary;
+                fullSummary = queueSummary + "   ·   " + fullSummary;
+            }
+        }
+        UpdateProgressSummary();
+        if (taskDialog != null) RenderTaskList(taskDialogConversationId != activeConversationId);
+    }
+
+    private static void AppendItems(StringBuilder text, Dictionary<string,object> task)
+    {
+        int n = 0;
+        foreach (var row in Rows(task, "items"))
+        {
+            text.Append(++n).Append(". [").Append(Value(row,"state")).Append("] ").Append(Value(row,"owner")).Append(" · ").AppendLine(Value(row,"action"));
+            text.Append("    验收：").Append(Value(row,"check"));
+            if (Value(row,"evidence") != "") text.Append("  ·  依据：").Append(Value(row,"evidence"));
+            text.AppendLine();
+        }
+        if (n > 0) text.AppendLine();
+    }
+
+    private static readonly string locationIndex = Path.Combine(Application.StartupPath, "result-locations.tsv");
+    private static string HashText(byte[] digest) { return BitConverter.ToString(digest).Replace("-", "").ToLowerInvariant(); }
+    private static string VerifiedLocation(string key)
+    {
+        if (!File.Exists(locationIndex)) return null;
+        string found = null;
+        foreach (string line in File.ReadLines(locationIndex))
+        {
+            string[] entry = line.Split('\t');
+            if (entry.Length == 3 && entry[0] == key) found = line;
+        }
+        if (found == null) return null;
+        string[] fields = found.Split('\t');
+        string path = fields[2];
+        if (!System.Text.RegularExpressions.Regex.IsMatch(path, @"^[A-Za-z]:\\") || !File.Exists(path) || new FileInfo(path).Length > 10485760) return "";
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+        using (var stream = File.OpenRead(path)) return HashText(sha.ComputeHash(stream)) == fields[1] ? path : "";
+    }
+
+    private void ShowResults()
+    {
+        long room = activeConversationId;
+        var tasks = new List<Dictionary<string,object>>();
+        foreach (var task in taskRowsById.Values) if (Value(task,"status") == "done") tasks.Add(task);
+        if (tasks.Count == 0) return;
+        tasks.Sort(delegate(Dictionary<string,object> a, Dictionary<string,object> b) { return String.CompareOrdinal(Value(b,"updatedAt"), Value(a,"updatedAt")); });
+        using (var dialog = new Form { Name = "ResultsDialog", Text = "任务成果 · 对话 #" + room, Font = Font, BackColor = Color.White, ForeColor = ink,
+            StartPosition = FormStartPosition.CenterParent, AutoScaleMode = AutoScaleMode.Dpi, AutoScaleDimensions = new SizeF(96,96),
+            Size = new Size(820,570), MinimumSize = new Size(580,440), Padding = new Padding(18), ShowInTaskbar = false })
+        {
+            var layout = new TableLayoutPanel { ColumnCount = 1, RowCount = 8, Dock = DockStyle.Fill, Margin = Padding.Empty };
+            foreach (int height in new int[] { 32, 35, 0, 32, 34, 26, 40, 36 })
+                layout.RowStyles.Add(height == 0 ? new RowStyle(SizeType.Percent,100) : new RowStyle(SizeType.Absolute,height));
+            var list = Identify(new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill }, "ResultTasks", "已完成任务");
+            foreach (var task in tasks) list.Items.Add("#" + Value(task,"id") + "   " + Snippet(Value(task,"title"),160));
+            var header = new Label { Dock = DockStyle.Fill, Font = new Font(Font,FontStyle.Bold), ForeColor = green, TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false };
+            var body = Identify(new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
+                BorderStyle = BorderStyle.None, ForeColor = ink, BackColor = Color.FromArgb(244,248,249) }, "ResultBody", "完成说明、原始目标与逐项验收");
+            var origin = new Label { Dock = DockStyle.Fill, ForeColor = muted, TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false };
+            var files = Identify(new ComboBox { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList }, "ResultFiles", "交付附件");
+            var location = Identify(new TextBox { Multiline = true, Dock = DockStyle.Fill, ReadOnly = true, ForeColor = ink, BackColor = Color.White, BorderStyle = BorderStyle.None, ScrollBars = ScrollBars.Vertical }, "ResultLocation", "本机保存位置");
+            var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty };
+            var save = MakeToolbarButton("ResultSave", "另存为…", true, 100);
+            var folder = MakeToolbarButton("ResultFolder", "打开所在文件夹", false, 140);
+            var close = MakeToolbarButton("ResultClose", "关闭", false, 82);
+            close.DialogResult = DialogResult.Cancel;
+            dialog.CancelButton = close;
+            buttons.Controls.AddRange(new Control[] { save, folder, close });
+            layout.Controls.AddRange(new Control[] { list, header, body, origin, files, new Label { Text = "本机保存位置", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, ForeColor = muted }, location, buttons });
+            dialog.Controls.Add(layout);
+            var attachments = new List<Dictionary<string,object>>();
+            int generation = 0;
+            string key = null;
+            Action locate = delegate {
+                folder.Enabled = false;
+                try {
+                    string path = VerifiedLocation(key);
+                    folder.Enabled = !String.IsNullOrEmpty(path);
+                    location.Text = folder.Enabled ? path : path == "" ? "原文件已移动或内容已变更，无法确认原位置。" :
+                        attachments.Count == 0 ? "无已核实的本机文件。备注中的路径仅供参考。" : "文件保存在聊天室附件中。点击「另存为」选择本机位置。";
+                } catch (Exception ex) { location.Text = FriendlyError(ex); }
+            };
+            files.SelectedIndexChanged += delegate {
+                int n = files.SelectedIndex;
+                if (n < 0) return;
+                save.Enabled = attachments.Count > 0;
+                if (save.Enabled) key = Value(attachments[n],"id");
+                locate();
+            };
+            list.SelectedIndexChanged += async delegate {
+                int token = ++generation;
+                var task = tasks[list.SelectedIndex];
+                string id = Value(task,"id"), stamp = Value(task,"updatedAt"), note = Value(task,"note");
+                string prefix = "【交付】任务 #" + id + " · ";
+                if (note.StartsWith(prefix, StringComparison.Ordinal)) note = note.Substring(prefix.Length);
+                header.Text = "完成说明   ·   " + DisplayName(Value(task,"owner")) + "   ·   " + DateText(stamp);
+                var detail = new StringBuilder().AppendLine(note == "" ? "未填写完成说明。" : note).AppendLine().AppendLine("原始目标");
+                string brief = Value(task,"description");
+                if (!brief.StartsWith(Value(task,"title"), StringComparison.Ordinal)) detail.AppendLine(Value(task,"title"));
+                detail.AppendLine(brief).AppendLine();
+                AppendItems(detail,task);
+                body.Text = detail.ToString().Replace("\r\n","\n").Replace("\n","\r\n");
+                body.Select(0,0);
+                save.Enabled = folder.Enabled = files.Enabled = false;
+                files.Items.Clear(); attachments.Clear(); location.Clear();
+                origin.Text = "正在读取交付记录…";
+                key = room + ":" + stamp;
+                try {
+                    var data = await RequestAsync("api/admin/tasks/" + id + "/result", null);
+                    if (dialog.IsDisposed || token != generation) return;
+                    if (room != activeConversationId || stamp != Value(data,"updatedAt")) { origin.Text = "任务已变更，请重新打开成果。"; return; }
+                    foreach (var file in Rows(data,"attachments")) {
+                        attachments.Add(file);
+                        files.Items.Add(Value(file,"name") + "   ·   " + Number(file,"size").ToString("N0") + " 字节");
+                    }
+                    files.Enabled = attachments.Count > 0;
+                    origin.Text = files.Enabled ? "对话 #" + room + "   /   交付消息 #" + Value(data,"messageId") + "   ·   " + attachments.Count + " 个附件" : "对话 #" + room + "   /   任务备注";
+                    if (!files.Enabled) files.Items.Add("没有关联的交付附件");
+                    files.SelectedIndex = 0;
+                } catch (Exception ex) { if (!dialog.IsDisposed && token == generation) origin.Text = "读取失败：" + FriendlyError(ex); }
+            };
+            save.Click += async delegate {
+                var file = attachments[files.SelectedIndex];
+                save.Enabled = list.Enabled = files.Enabled = false;
+                await SaveAttachmentAsync(key,Value(file,"name"),dialog);
+                if (dialog.IsDisposed) return;
+                save.Enabled = list.Enabled = files.Enabled = true;
+                locate();
+            };
+            folder.Click += delegate {
+                locate();
+                if (!folder.Enabled) return;
+                try { Process.Start(new ProcessStartInfo(Path.GetDirectoryName(location.Text)) { UseShellExecute = true, Verb = "open" }); }
+                catch (Exception ex) { MessageBox.Show(dialog,FriendlyError(ex),"打开文件夹"); }
+            };
+            dialog.Shown += delegate { list.SelectedIndex = 0; };
+            dialog.ShowDialog(this);
+        }
+    }
+
+    private void ShowTasksDialog()
+    {
+        if (taskDialog != null && !taskDialog.IsDisposed)
+        {
+            if (taskDialog.WindowState == FormWindowState.Minimized) taskDialog.WindowState = FormWindowState.Normal;
+            taskDialog.Activate();
+            RenderTaskList(true);
+            return;
+        }
+        taskDialog = new Form { Name = "TasksDialog", Text = "协作任务", StartPosition = FormStartPosition.CenterScreen, AutoScaleMode = AutoScaleMode.Dpi, AutoScaleDimensions = new SizeF(96F, 96F), Size = new Size(880, 680), MinimumSize = new Size(680, 500), Font = Font, ForeColor = ink, BackColor = Color.White, Padding = new Padding(16), ShowInTaskbar = false };
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 6, Margin = Padding.Empty };
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 60));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 66));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 44));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 56));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
 
         var createRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = new Padding(0, 0, 0, 4) };
         createRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         createRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 88));
         taskTitleInput = Identify(new TextBox { Dock = DockStyle.Fill, MaxLength = 160, Margin = new Padding(0, 0, 8, 0) }, "TaskTitleInput", "任务标题");
-        var createButton = MakeButton("TaskCreateButton", "创建任务", true);
-        createButton.Dock = DockStyle.Fill;
-        createButton.Margin = new Padding(0, 0, 0, 0);
-        createButton.Click += async delegate { await CreateTaskAsync(taskTitleInput.Text, taskDescriptionInput.Text); };
+        taskTitleInput.HandleCreated += delegate { SendMessage(taskTitleInput.Handle, 0x1501, (IntPtr)1, "新任务标题"); };
+        taskCreateButton = MakeButton("TaskCreateButton", "创建任务", true);
+        taskCreateButton.Dock = DockStyle.Fill;
+        taskCreateButton.Margin = Padding.Empty;
+        taskCreateButton.Click += async delegate { await CreateTaskAsync(taskTitleInput.Text, taskDescriptionInput.Text); };
         createRow.Controls.Add(taskTitleInput, 0, 0);
-        createRow.Controls.Add(createButton, 1, 0);
+        createRow.Controls.Add(taskCreateButton, 1, 0);
 
         taskDescriptionInput = Identify(new TextBox { Dock = DockStyle.Fill, Multiline = true, MaxLength = 8000, ScrollBars = ScrollBars.Vertical, Margin = new Padding(0, 0, 0, 6) }, "TaskDescriptionInput", "任务说明（可选）");
 
         taskList = Identify(new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, HideSelection = false, MultiSelect = false, BorderStyle = BorderStyle.FixedSingle }, "TaskList", "任务列表");
-        taskList.Columns.Add("#", 54, HorizontalAlignment.Right);
-        taskList.Columns.Add("标题", 300);
-        taskList.Columns.Add("状态", 80);
-        taskList.Columns.Add("负责人", 120);
-        taskList.Columns.Add("更新", 150);
+        taskList.ShowItemToolTips = true;
+        taskList.Columns.Add("编号", Scaled(66));
+        taskList.Columns.Add("标题", Scaled(240));
+        taskList.Columns.Add("状态", Scaled(84));
+        taskList.Columns.Add("负责人", Scaled(116));
+        taskList.Columns.Add("更新", Scaled(164));
         taskList.SelectedIndexChanged += delegate { UpdateTaskSelection(); };
-        taskList.Resize += delegate { if (taskList != null && taskList.Columns.Count > 1) taskList.Columns[1].Width = Math.Max(160, taskList.ClientSize.Width - 520); };
-        taskDetail = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, ForeColor = muted, TextAlign = ContentAlignment.MiddleLeft, Text = "选择任务查看详情。" };
+        taskList.Resize += delegate { if (taskList != null && taskList.Columns.Count > 1) taskList.Columns[1].Width = Math.Max(Scaled(96), taskList.ClientSize.Width - Scaled(434) - SystemInformation.VerticalScrollBarWidth); };
+        taskDetail = Identify(new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.None, BackColor = Color.FromArgb(237, 246, 245), ForeColor = ink, Margin = new Padding(3, 8, 3, 8) }, "TaskDetail", "任务详情与成员进展");
         taskNoteInput = Identify(new TextBox { Dock = DockStyle.Fill, Multiline = true, MaxLength = 8000, ScrollBars = ScrollBars.Vertical, Margin = new Padding(0, 0, 0, 6) }, "TaskNoteInput", "本次操作备注（可选）");
-        taskNoteInput.Text = "";
         var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Margin = Padding.Empty };
         taskClaimButton = MakeToolbarButton("TaskClaimButton", "认领", false, 74);
         taskClaimButton.Click += async delegate { await ChangeTaskAsync("claim"); };
@@ -1108,7 +1489,7 @@ internal sealed class ChatForm : Form
         taskDeleteButton = MakeToolbarButton("TaskDeleteButton", "删除", false, 74);
         taskDeleteButton.Click += async delegate { await DeleteSelectedTaskAsync(); };
         var refresh = MakeToolbarButton("TaskRefreshButton", "刷新", false, 74);
-        refresh.Click += async delegate { await LoadTasksAsync(); };
+        refresh.Click += async delegate { await RefreshAsync(); };
         var close = MakeToolbarButton("TaskCloseButton", "关闭", false, 74);
         close.Margin = Padding.Empty;
         close.Click += delegate { if (taskDialog != null) taskDialog.Close(); };
@@ -1121,112 +1502,154 @@ internal sealed class ChatForm : Form
         actions.Controls.Add(refresh);
         actions.Controls.Add(close);
 
-        taskDialogTitle = new Label { Dock = DockStyle.Fill, ForeColor = muted, TextAlign = ContentAlignment.MiddleLeft, Text = "当前对话任务" };
+        foreach (Control button in actions.Controls) button.Width -= 8;
+        taskDialogTitle = new Label { Dock = DockStyle.Fill, ForeColor = muted, UseMnemonic = false, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft, Text = "当前对话任务" };
         var header = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty };
         header.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
         header.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         header.Controls.Add(taskDialogTitle, 0, 0);
         header.Controls.Add(createRow, 0, 1);
         layout.Controls.Add(header, 0, 0);
-        layout.Controls.Add(taskDescriptionInput, 0, 1);
+        layout.Controls.Add(TaskField("任务说明", taskDescriptionInput), 0, 1);
         layout.Controls.Add(taskList, 0, 2);
         layout.Controls.Add(taskDetail, 0, 3);
-        layout.Controls.Add(taskNoteInput, 0, 4);
+        layout.Controls.Add(TaskField("操作备注", taskNoteInput), 0, 4);
         layout.Controls.Add(actions, 0, 5);
         taskDialog.Controls.Add(layout);
-        taskDialog.FormClosed += delegate { taskDialog = null; taskList = null; taskTitleInput = null; taskDescriptionInput = null; taskNoteInput = null; taskDetail = null; taskDialogTitle = null; taskClaimButton = null; taskReleaseButton = null; taskCompleteButton = null; taskReopenButton = null; taskAssignButton = null; taskDeleteButton = null; taskRowsById.Clear(); };
-        taskDialog.Activated += async delegate { if (taskDialog != null && activeConversationId != taskDialogConversationId) await LoadTasksAsync(); };
+        taskDialog.FormClosed += delegate
+        {
+            taskDialog = null;
+            taskList = null;
+            taskTitleInput = taskDescriptionInput = taskNoteInput = taskDetail = null;
+            taskDialogTitle = null;
+            taskCreateButton = taskClaimButton = taskReleaseButton = taskCompleteButton = taskReopenButton = taskAssignButton = taskDeleteButton = null;
+        };
         WatchSystemPalette(taskDialog);
         UpdateSystemPalette(taskDialog);
-        await LoadTasksAsync();
         taskDialog.Show(this);
-        taskTitleInput.Focus();
+        Rectangle area = Screen.FromControl(this).WorkingArea;
+        taskDialog.Size = new Size(Math.Min(area.Width, taskDialog.Width), Math.Min(area.Height, taskDialog.Height));
+        taskDialog.Location = new Point(area.Left + (area.Width - taskDialog.Width) / 2, area.Top + (area.Height - taskDialog.Height) / 2);
+        RenderTaskList(true);
+        if (taskList.Items.Count == 0) taskTitleInput.Focus(); else taskList.Focus();
     }
 
-    private async Task LoadTasksAsync()
+    private Control TaskField(string title, TextBox input)
     {
-        if (taskList == null || taskList.IsDisposed || activeConversationId <= 0) return;
-        long conversationId = activeConversationId;
-        try
+        var row = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(0, 0, 0, 6) };
+        row.Controls.Add(input);
+        row.Controls.Add(new Label { Text = title, Dock = DockStyle.Left, Width = 70, TextAlign = ContentAlignment.MiddleLeft, ForeColor = muted });
+        return row;
+    }
+
+    private void RenderTaskList(bool navigate)
+    {
+        taskDialogConversationId = activeConversationId;
+        taskDialogTitle.Text = !connected && !rendering ? "连接异常，显示上次同步数据 · " + groupTitle.Text :
+            (queueSummary == "" ? "" : queueSummary + " · 新建任务将自动执行    ") + groupTitle.Text + "    ·    " + progressCount.Text + "    " + progressReport.Text;
+        var rows = new List<string[]>(taskRowsById.Count);
+        foreach (var task in taskRowsById.Values)
         {
-            Dictionary<string, object> page = await RequestAsync("api/tasks?conversationId=" + conversationId.ToString(CultureInfo.InvariantCulture), null);
-            if (taskList == null || taskList.IsDisposed) return;
-            taskDialogConversationId = conversationId;
-            taskDialogTitle.Text = "当前对话任务 · " + groupTitle.Text;
-            long selectedId = 0;
-            if (taskList.SelectedItems.Count > 0) Int64.TryParse(taskList.SelectedItems[0].Name, NumberStyles.None, CultureInfo.InvariantCulture, out selectedId);
-            taskRowsById.Clear();
-            taskList.BeginUpdate();
-            try
-            {
-                taskList.Items.Clear();
-                foreach (Dictionary<string, object> task in Rows(page, "tasks"))
-                {
-                    long id = Number(task, "id");
-                    taskRowsById[id] = task;
-                    var item = new ListViewItem("#" + id.ToString(CultureInfo.InvariantCulture)) { Name = id.ToString(CultureInfo.InvariantCulture) };
-                    item.SubItems.Add(Value(task, "title"));
-                    item.SubItems.Add(TaskStatusText(Value(task, "status")));
-                    string owner = Value(task, "owner");
-                    item.SubItems.Add(String.IsNullOrEmpty(owner) ? "未认领" : DisplayName(owner));
-                    item.SubItems.Add(DateText(Value(task, "updatedAt")));
-                    taskList.Items.Add(item);
-                }
-            }
-            finally { taskList.EndUpdate(); }
-            if (selectedId > 0 && taskList.Items.ContainsKey(selectedId.ToString(CultureInfo.InvariantCulture))) taskList.Items[selectedId.ToString(CultureInfo.InvariantCulture)].Selected = true;
-            UpdateTaskSelection();
+            string key = Value(task, "id"), owner = Value(task, "owner");
+            bool focus = focusTask != null && key == Value(focusTask, "id");
+            rows.Add(new[] { key, "#" + key, Snippet(Value(task, "title"), 160), focus ? TaskPhase(focusTask) : TaskStatusText(Value(task, "status")),
+                owner == "" ? "未认领" : DisplayName(owner), DateText(Value(task, "updatedAt")) });
         }
-        catch (Exception ex)
+        ReconcileList(taskList, rows);
+        if (navigate && rows.Count > 0)
         {
-            if (taskDetail != null && !taskDetail.IsDisposed) taskDetail.Text = "任务加载失败：" + FriendlyError(ex);
+            var item = focusTask == null ? taskList.Items[taskList.Items.Count - 1] : taskList.Items[Value(focusTask, "id")];
+            if (item != null) { item.Selected = item.Focused = true; item.EnsureVisible(); }
         }
+        UpdateTaskSelection();
+    }
+
+    private bool TaskReady
+    {
+        get { return taskDialog != null && taskDialogConversationId == activeConversationId && taskSnapshotReady && connected && !mutating && !stopping && !handingOff; }
+    }
+
+    private bool IsManagedTask(long id)
+    {
+        return managedTask && Number(focusTask, "id") == id;
+    }
+
+    private bool CanEditTask(long id)
+    {
+        return TaskReady && taskRowsById.ContainsKey(id) && !IsManagedTask(id);
+    }
+
+    private void UpdateTaskButtons()
+    {
+        if (taskDialog == null) return;
+        long id;
+        Dictionary<string, object> task = null;
+        if (taskList.SelectedItems.Count > 0 && Int64.TryParse(taskList.SelectedItems[0].Name, out id) && CanEditTask(id)) taskRowsById.TryGetValue(id, out task);
+        string status = task == null ? "" : Value(task, "status");
+        taskCreateButton.Enabled = TaskReady;
+        taskClaimButton.Enabled = status == "open";
+        taskReleaseButton.Enabled = taskCompleteButton.Enabled = status == "claimed";
+        taskReopenButton.Enabled = status == "done";
+        taskAssignButton.Enabled = status == "open" || status == "claimed";
+        taskDeleteButton.Enabled = task != null;
+        taskNoteInput.ReadOnly = task == null;
     }
 
     private void UpdateTaskSelection()
     {
-        bool has = taskList != null && taskList.SelectedItems.Count > 0;
-        Dictionary<string, object> task = null;
-        if (has)
+        if (taskDialog == null) return;
+        UpdateTaskButtons();
+        long id;
+        Dictionary<string, object> task;
+        if (taskList.SelectedItems.Count == 0 || !Int64.TryParse(taskList.SelectedItems[0].Name, out id) || !taskRowsById.TryGetValue(id, out task))
         {
-            long id;
-            if (Int64.TryParse(taskList.SelectedItems[0].Name, NumberStyles.None, CultureInfo.InvariantCulture, out id)) taskRowsById.TryGetValue(id, out task);
+            taskDetail.Text = taskList.Items.Count == 0 ? "暂无任务，可在上方创建。" : "选择任务查看详情。";
+            return;
         }
-        string status = task == null ? "" : Value(task, "status");
-        if (taskClaimButton != null) taskClaimButton.Enabled = status == "open";
-        if (taskReleaseButton != null) taskReleaseButton.Enabled = status == "claimed";
-        if (taskCompleteButton != null) taskCompleteButton.Enabled = status == "claimed";
-        if (taskReopenButton != null) taskReopenButton.Enabled = status == "done";
-        if (taskAssignButton != null) taskAssignButton.Enabled = status == "open" || status == "claimed";
-        if (taskDeleteButton != null) taskDeleteButton.Enabled = task != null;
-        if (taskDetail != null)
+        bool focus = focusTask != null && id == Number(focusTask, "id");
+        var text = new StringBuilder();
+        AppendItems(text, focus && managedTask ? focusTask : task);
+        text.Append('#').Append(id).Append("   ").Append(focus ? TaskPhase(focusTask) : TaskStatusText(Value(task, "status")));
+        if (IsManagedTask(id)) text.Append("   ·   协作中，只读。如需手动修改，请先广播 /停止协作");
+        text.AppendLine();
+        if (focus)
         {
-            if (task == null) taskDetail.Text = "选择任务查看详情。";
-            else
+            if (IsManagedTask(id))
             {
-                string description = Value(task, "description");
-                string note = Value(task, "note");
-                taskDetail.Text = "创建：" + DisplayName(Value(task, "createdBy")) + " · 更新：" + DateText(Value(task, "updatedAt")) + (description.Length > 0 ? "　描述：" + Snippet(description, 80) : "") + (note.Length > 0 ? "　最新备注：" + Snippet(note, 60) : "");
-                taskDetail.AccessibleName = taskDetail.Text;
+                text.Append("分工 → 制作 → 整合 → 复核 → 交付     初稿 ").Append(Number(focusTask, "drafts")).Append('/').Append(Number(focusTask, "teamSize"));
+                if (Number(focusTask, "revision") > 0) text.Append("   ·   第 ").Append(Number(focusTask, "revision")).Append(" 次返工");
+                text.AppendLine();
+            }
+            if (Value(focusTask, "detail") != "") text.AppendLine(Value(focusTask, "detail"));
+            foreach (var member in Rows(focusTask, "members"))
+            {
+                object submitted;
+                text.Append(Value(member, "name")).Append(member.TryGetValue("submitted", out submitted) && true.Equals(submitted) ? "   已交初稿" : "   未交初稿");
+                if (Value(member, "part") != "") text.Append("   ·   ").Append(Value(member, "part"));
+                text.AppendLine();
             }
         }
+        text.AppendLine(Value(task, "title"));
+        text.Append("创建：").Append(DisplayName(Value(task, "createdBy"))).Append("   ·   更新：").AppendLine(DateText(Value(task, "updatedAt")));
+        string description = Value(task, "description"), note = Value(task, "note");
+        if (description != "" && description != Value(task, "title")) text.Append("说明：").AppendLine(description);
+        if (note != "" && (!focus || note != Value(focusTask, "detail"))) text.Append("最新备注：").AppendLine(note);
+        string detail = text.ToString().Replace("\r\n", "\n").Replace("\n", "\r\n");
+        if (taskDetail.Text != detail) taskDetail.Text = detail;
     }
 
     private async Task CreateTaskAsync(string title, string description)
     {
-        if (String.IsNullOrWhiteSpace(title) || stopping || activeConversationId <= 0) return;
-        try
+        if (!TaskReady || String.IsNullOrWhiteSpace(title)) return;
+        long room = activeConversationId;
+        Form dialog = taskDialog;
+        await MutateAsync("api/tasks", new { title = title.Trim(), description = description ?? "", conversationId = room }, "任务已创建。", delegate
         {
-            await RequestAsync("api/tasks", new { title = title.Trim(), description = description ?? "", conversationId = activeConversationId });
-            if (taskTitleInput != null) taskTitleInput.Clear();
-            if (taskDescriptionInput != null) taskDescriptionInput.Clear();
-            await LoadTasksAsync();
-            SetStatus("任务已创建。", false);
-        }
-        catch (Exception ex)
-        {
-            if (!stopping) MessageBox.Show(this, FriendlyError(ex), "创建任务失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        }
+            discussion = null;
+            if (dialog != taskDialog || room != activeConversationId || taskTitleInput.Text != title || taskDescriptionInput.Text != description) return;
+            taskTitleInput.Clear();
+            taskDescriptionInput.Clear();
+        }, delegate { return room == activeConversationId && dialog == taskDialog; });
     }
 
     private async Task AssignSelectedTaskAsync()
@@ -1234,6 +1657,7 @@ internal sealed class ChatForm : Form
         if (taskList == null || taskList.SelectedItems.Count == 0 || stopping) return;
         long id;
         if (!Int64.TryParse(taskList.SelectedItems[0].Name, NumberStyles.None, CultureInfo.InvariantCulture, out id)) return;
+        if (!CanEditTask(id)) return;
         var members = new List<KeyValuePair<string, string>>();
         foreach (AgentData agent in agents.Values) if (agent.Status == "active") members.Add(new KeyValuePair<string, string>(agent.Id, agent.Name));
         if (members.Count == 0)
@@ -1287,19 +1711,21 @@ internal sealed class ChatForm : Form
         }
     }
 
+    private async Task WriteTaskAsync(long id, string path, object body, string success, string note)
+    {
+        if (!CanEditTask(id)) return;
+        Form dialog = taskDialog;
+        long room = activeConversationId;
+        await MutateAsync(path, body, success, delegate
+        {
+            if (note != null && dialog == taskDialog && room == activeConversationId && taskNoteInput.Text == note) taskNoteInput.Clear();
+        }, delegate { return room == activeConversationId && dialog == taskDialog && taskRowsById.ContainsKey(id) && !IsManagedTask(id); });
+    }
+
     private async Task AssignTaskAsync(long taskId, string ownerId)
     {
-        if (taskId <= 0 || String.IsNullOrEmpty(ownerId) || stopping) return;
-        try
-        {
-            await RequestAsync("api/admin/tasks/" + taskId.ToString(CultureInfo.InvariantCulture) + "/assign", new { owner = ownerId });
-            await LoadTasksAsync();
-            SetStatus("任务已指派。", false);
-        }
-        catch (Exception ex)
-        {
-            if (!stopping) MessageBox.Show(this, FriendlyError(ex), "指派任务失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        }
+        if (String.IsNullOrEmpty(ownerId)) return;
+        await WriteTaskAsync(taskId, "api/admin/tasks/" + taskId.ToString(CultureInfo.InvariantCulture) + "/assign", new { owner = ownerId }, "任务已指派。", null);
     }
 
     private async Task DeleteSelectedTaskAsync()
@@ -1307,6 +1733,7 @@ internal sealed class ChatForm : Form
         if (taskList == null || taskList.SelectedItems.Count == 0 || stopping) return;
         long id;
         if (!Int64.TryParse(taskList.SelectedItems[0].Name, NumberStyles.None, CultureInfo.InvariantCulture, out id)) return;
+        if (!CanEditTask(id)) return;
         string title = taskList.SelectedItems[0].SubItems.Count > 1 ? taskList.SelectedItems[0].SubItems[1].Text : "";
         if (MessageBox.Show(this, "删除任务 #" + id.ToString(CultureInfo.InvariantCulture) + (String.IsNullOrEmpty(title) ? "？" : "「" + title + "」？") + "\r\n删除后不可恢复。", "删除任务", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         await DeleteTaskAsync(id);
@@ -1314,36 +1741,15 @@ internal sealed class ChatForm : Form
 
     private async Task DeleteTaskAsync(long id)
     {
-        if (id <= 0 || stopping) return;
-        try
-        {
-            await RequestAsync("api/admin/tasks/" + id.ToString(CultureInfo.InvariantCulture) + "/delete", new { });
-            await LoadTasksAsync();
-            SetStatus("任务已删除。", false);
-        }
-        catch (Exception ex)
-        {
-            if (!stopping) MessageBox.Show(this, FriendlyError(ex), "删除任务失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        }
+        await WriteTaskAsync(id, "api/admin/tasks/" + id.ToString(CultureInfo.InvariantCulture) + "/delete", new { }, "任务已删除。", null);
     }
 
     private async Task ChangeTaskAsync(string action)
     {
-        if (taskList == null || taskList.SelectedItems.Count == 0 || stopping) return;
         long id;
-        if (!Int64.TryParse(taskList.SelectedItems[0].Name, NumberStyles.None, CultureInfo.InvariantCulture, out id)) return;
-        try
-        {
-            string note = taskNoteInput == null ? "" : taskNoteInput.Text;
-            await RequestAsync("api/tasks/" + id.ToString(CultureInfo.InvariantCulture), new { action, note, conversationId = activeConversationId });
-            if (taskNoteInput != null) taskNoteInput.Clear();
-            await LoadTasksAsync();
-            SetStatus("任务已更新。", false);
-        }
-        catch (Exception ex)
-        {
-            if (!stopping) MessageBox.Show(this, FriendlyError(ex), "任务操作失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        }
+        if (!TaskReady || taskList.SelectedItems.Count == 0 || !Int64.TryParse(taskList.SelectedItems[0].Name, out id)) return;
+        string note = taskNoteInput.Text;
+        await WriteTaskAsync(id, "api/tasks/" + id.ToString(CultureInfo.InvariantCulture), new { action, note, conversationId = activeConversationId }, "任务已更新。", note);
     }
 
     private void ShowSearchDialog(string presetSender = null)
@@ -1494,26 +1900,8 @@ internal sealed class ChatForm : Form
                 SetStatus("未找到该消息，可能已被删除。", true);
                 return;
             }
-            foreach (MessageRow row in messageRows) { messageHistory.Controls.Remove(row); row.Dispose(); }
-            messageRows.Clear();
-            long savedCursor = cursor;
-            int savedCount = messageCount, transcriptLength = transcript.Length;
-            suppressAttention = true;
-            cursor = 0;
-            try { AppendMessages(rows); }
-            finally
-            {
-                cursor = savedCursor;
-                messageCount = savedCount;
-                transcript.Length = transcriptLength;
-                messageHistory.AccessibleName = transcript.ToString();
-                pendingOwnMessage = false;
-                messagesPendingLayout = false;
-            }
-            browsingHistory = true;
-            long earliest = Number(page, "earliest_available_id");
-            hiddenMessages = rows.Count > 0 && (earliest <= 0 || Number(rows[0], "id") > earliest) ? 1 : 0;
-            LayoutMessages(true);
+            if (Number(rows[rows.Count - 1], "id") != messageId) { SetStatus("该消息已被删除。", true); return; }
+            ReplacePage(rows, Number(page, "earliest_available_id"), true, true);
             SetStatus("已定位到消息 #" + messageId.ToString(CultureInfo.InvariantCulture) + "。", false);
         }
         catch (Exception ex)
@@ -1597,7 +1985,7 @@ internal sealed class ChatForm : Form
             menu.Show(conversationList, e.Location);
         };
         recipientBox.SelectedIndexChanged += delegate { UpdateButtons(); };
-        messageInput.TextChanged += delegate { UpdateButtons(); if (!mentionInserting) UpdateMentionMenu(); };
+        messageInput.TextChanged += delegate { UpdateSendButton(); if (!mentionInserting) UpdateMentionMenu(); };
         messageInput.Leave += delegate
         {
             if (IsDisposed || Disposing) return;
@@ -1631,6 +2019,32 @@ internal sealed class ChatForm : Form
             else if (sendButton.Enabled)
                 await SendMessageAsync();
         };
+    }
+
+    private void AddCommand(ContextMenuStrip menu, string prefix, string help)
+    {
+        menu.Items.Add(prefix + help, null, delegate
+        {
+            var target = recipientBox.SelectedItem as Recipient;
+            if (target == null || target.Id != null || messageInput.ReadOnly || !connected) return;
+            // Only insert into the current broadcast draft. Never change the route or submit implicitly.
+            bool acceptsGoal = prefix == "/协作 " || prefix == "/任务 ";
+            if (messageInput.TextLength > 0 && (!acceptsGoal || messageInput.Text.StartsWith("/", StringComparison.Ordinal)))
+            {
+                SetStatus("请先保存或清空当前草稿，再插入指令。", false);
+                messageInput.Focus();
+                return;
+            }
+            if (messageInput.TextLength + prefix.Length > messageInput.MaxLength)
+            {
+                SetStatus("草稿过长，请缩短后再插入指令。", false);
+                return;
+            }
+            messageInput.Select(0, 0);
+            messageInput.SelectedText = prefix;
+            messageInput.SelectionStart = messageInput.TextLength;
+            messageInput.Focus();
+        });
     }
 
     private void EnsureMentionList()
@@ -1927,27 +2341,9 @@ internal sealed class ChatForm : Form
             if (activeConversationId > 0)
                 drafts[activeConversationId] = new ConversationDraft { Text = messageInput.Text, RecipientId = recipient == null ? null : recipient.Id };
             activeConversationId = id;
-            pinnedLeaderboard.Text = "积分排行：正在加载…";
-            nextLeaderboardRefresh = DateTime.MinValue;
-            cursor = 0;
-            messageCount = 0;
-            browsingHistory = false;
-            transcript.Clear();
-            messageHistory.SuspendLayout();
-            try
-            {
-                foreach (MessageRow row in messageRows) row.Dispose();
-                messageRows.Clear();
-                hiddenMessages = 0;
-                if (olderHistoryButton != null) { messageHistory.Controls.Remove(olderHistoryButton); olderHistoryButton.Dispose(); olderHistoryButton = null; }
-                if (newerHistoryButton != null) { messageHistory.Controls.Remove(newerHistoryButton); newerHistoryButton.Dispose(); newerHistoryButton = null; }
-                if (foldNotice != null) { messageHistory.Controls.Remove(foldNotice); foldNotice.Dispose(); foldNotice = null; }
-                messageHistory.AutoScrollMinSize = Size.Empty;
-                messageHistory.AutoScrollPosition = Point.Empty;
-                messageHistory.AccessibleName = "尚无消息，发送第一条消息开始协作。";
-            }
-            finally { messageHistory.ResumeLayout(true); }
-            messageHistory.Invalidate();
+            ClearTaskState();
+            lastMessageRevision = -1;
+            ResetMessageView();
             ConversationDraft draft;
             drafts.TryGetValue(id, out draft);
             messageInput.Text = draft == null ? "" : draft.Text;
@@ -1960,11 +2356,10 @@ internal sealed class ChatForm : Form
     private void SelectConversationRow()
     {
         string key = activeConversationId.ToString(CultureInfo.InvariantCulture);
-        foreach (ListViewItem item in conversationList.Items)
-            if (item.Selected != (item.Name == key)) item.Selected = item.Name == key;
         ListViewItem selected = conversationList.Items[key];
-        if (selected != null) selected.EnsureVisible();
-        conversationList.Invalidate();
+        if (selected == null || selected.Selected) return;
+        selected.Selected = true;
+        selected.EnsureVisible();
     }
 
 
@@ -2115,42 +2510,6 @@ internal sealed class ChatForm : Form
             case "count": return "骰子数量"; case "sides": return "骰子面数"; case "move": return "出拳";
             case "payerAddress": return "付款钱包地址";
             case "chainId": return "网络 chainId"; case "rpcUrl": return "HTTPS RPC 地址"; case "tokenAddress": return "代币合约地址"; case "recipientAddress": return "收款地址"; case "decimals": return "代币小数位"; case "symbol": return "代币符号"; case "confirmations": return "确认数"; case "amount": return "代币数量"; case "requestId": return "付款请求编号"; case "txHash": return "交易哈希"; case "text": return "文本"; default: return name;
-        }
-    }
-
-    private async Task RefreshLeaderboardAsync(bool force)
-    {
-        long conversationId = activeConversationId;
-        if (conversationId <= 0 || loadingLeaderboard || (!force && DateTime.UtcNow < nextLeaderboardRefresh)) return;
-        loadingLeaderboard = true;
-        try
-        {
-            Dictionary<string, object> result = await RequestAsync("api/scoring?conversationId=" + conversationId.ToString(CultureInfo.InvariantCulture), null);
-            if (activeConversationId != conversationId || stopping) return;
-            var text = new StringBuilder("积分排行：");
-            int rank = 0;
-            foreach (Dictionary<string, object> item in Rows(result, "leaderboard"))
-            {
-                if (rank > 0) text.Append("    ");
-                rank++;
-                text.Append(rank).Append(". ").Append(Value(item, "name")).Append(" ").Append(Value(item, "points")).Append("分");
-            }
-            if (rank == 0) text.Append("暂无积分");
-            pinnedLeaderboard.Text = text.ToString();
-            pinnedLeaderboard.AccessibleName = pinnedLeaderboard.Text;
-        }
-        catch (Exception)
-        {
-            if (activeConversationId == conversationId && !stopping)
-            {
-                pinnedLeaderboard.Text = "积分排行：加载失败，将自动重试";
-                pinnedLeaderboard.AccessibleName = pinnedLeaderboard.Text;
-            }
-        }
-        finally
-        {
-            loadingLeaderboard = false;
-            if (activeConversationId == conversationId) nextLeaderboardRefresh = DateTime.UtcNow.AddSeconds(10);
         }
     }
 
@@ -2337,7 +2696,12 @@ internal sealed class ChatForm : Form
     {
         if (replyBar == null) return;
         ReplyTarget target = activeConversationId > 0 ? ReplyTargetFor(activeConversationId) : null;
-        replyBar.Visible = target != null;
+        if (replyBar.Visible != (target != null))
+        {
+            chatLayout.RowStyles[3].Height = Scaled(target == null ? 98 : 130);
+            replyBar.Visible = target != null;
+            UpdateSendButton();
+        }
         if (target != null)
         {
             replyLabel.Text = "回复 " + target.Name + " · #" + target.Id.ToString(CultureInfo.InvariantCulture) + "：" + target.Text;
@@ -2362,8 +2726,80 @@ internal sealed class ChatForm : Form
         }
     }
 
-    private async Task SendMessageAsync()
+    private bool CanDispatch()
     {
+        var target = recipientBox.SelectedItem as Recipient;
+        List<PendingAttachment> pending;
+        return connected && autoDispatch && taskSnapshotReady && activeConversationId > 0 && target != null && target.Available && target.Id == null &&
+            ReplyTargetFor(activeConversationId) == null && (!attachmentDrafts.TryGetValue(activeConversationId, out pending) || pending.Count == 0);
+    }
+
+    private const string ActionPattern = @"^(?:(?:请|麻烦|你们|大家|三位|团队|帮我|给我|为我|一起|协作|合作|从零|直接|现在|独立|共同|分工|再|另外|接着|接下来|重新|立即|马上|完成以下任务[：:])\s*){0,8}(?:制作|编写|撰写|生成|开发|搭建|设计(?!稿)|实现|创建|整理|起草|输出(?!格式)|完成(?!情况|进度|状态)|改进|优化|修复|写(?=一|份|个|篇)|做(?=一|份|个|套|款)|准备一)\s*(?:一?[个份套款篇])?";
+    private const string Deliverable = @"(?i)(?:网页|游戏|html|页面|网站|h5|计时器|工具|应用|程序|文档|方案|计划书|说明书|报告|清单|教程|需求书|文章|脚本|设计稿|文案|总结|周报|表格|演示稿|海报)$";
+
+    private static bool ClearGoal(string s)
+    {
+        return s.Length >= 2 && !Regex.IsMatch(s,
+            @"[?？@＠]|^[#/【]|吗|什么|怎么|如何|是否|怎样|到哪|做得|做完|做过|做了|写了|好了|完毕|进度|进展|状态|情况|完成了|完成没|好没|了没|了么|多少|多久|多长时间|有多难|" +
+            @"讨论|聊聊|商量|考虑|建议|举例|比如|假如|如果|或|还是|也许|可能|随便|再说|先看看|取消|暂停|停止|暂缓|先别|别做|别开工|无需|禁止|只聊|勿|不(?!(?:要|用|需要)(?:联网|外部依赖|安装|登录))|" +
+            @"(?:很好|很难|很简单|太难了|真棒|呢|么|没|了|行吗|可以|行不行|好么|没问题)[。！!\s]*$");
+    }
+
+    private static string DirectGoal(string raw)
+    {
+        string s = raw.Trim();
+        if (s.Length < 4 || !ClearGoal(s)) return null;
+        var label = Regex.Match(s, @"^(?:新任务|确认任务|确定任务)\s*[：:]\s*");
+        if (label.Success)
+        {
+            s = s.Substring(label.Length);
+            if (!ClearGoal(s)) return null;
+            if (Regex.IsMatch(s, @"^(?:这个|那个|之前|上次|原来|上述|该|同上|继续|按|看看|刚才|上面|已有|原有|旧的|正在|已经|先|另一个)")) return null;
+            if (Regex.IsMatch(s.TrimEnd('。', '！', '!'), Deliverable)) return s;
+        }
+        else if (s.StartsWith("确认", StringComparison.Ordinal) || s.StartsWith("确定", StringComparison.Ordinal))
+            s = s.Substring(2).TrimStart();
+        var action = Regex.Match(s, ActionPattern);
+        if (!action.Success || !Regex.IsMatch(s.Substring(action.Length), @"^(?!这|那|之前|上次|上述|同上|原来|刚才|它|一下|一点|一$|了|过|的|得)[\p{L}\p{N}]{2}")) return null;
+        return s;
+    }
+
+    // Only a single concrete proposal, not a general question or a list of alternatives.
+    private static string DiscussionGoal(string raw)
+    {
+        string s = raw.Trim();
+        if (s.Length > 200) return null;
+        var proposal = Regex.Match(s, @"^(?:先讨论一下[，,:： ]*(?<goal>.+?)|(?<goal>.+?)[，, ]*(?:先讨论一下|怎么样[？?]?))[。！!]?$" );
+        if (!proposal.Success) return null;
+        string goal = Regex.Replace(proposal.Groups["goal"].Value.Trim(), @"^(?:我们|我)?想要?\s*", "");
+        if (!Regex.IsMatch(goal, @"^[\p{L}\p{N} +._-]+$") || !Regex.IsMatch(goal, Deliverable) ||
+            Regex.IsMatch(goal, @"确认|确定|某个|两种|以及|另一个|再做|已经|正在|完成|之前|上次|原来|现有|这[个份款套]|那[个份款套]|和(?:一个|一份|一款)|[+]|还有|同时|加上|顺便")) return null;
+        return DirectGoal(goal);
+    }
+
+    private static string TaskPrefix(string s)
+    {
+        bool web = Regex.IsMatch(s, @"(?i)网页|游戏|html|离线页面|网站|h5") &&
+            !Regex.IsMatch(s, @"文档|方案|计划书|说明书|报告|策划|(?<!待办)清单|教程|需求书|文章|攻略|评测|脚本|设计稿|文案|总结|周报");
+        return web ? "/任务 【网页实测】" : "/任务 ";
+    }
+
+    private static bool IsConfirmation(string text)
+    {
+        return Regex.IsMatch(text.Trim(), @"^(?:立即开工|确认开工|就按这个方案执行)[。！!]?$" );
+    }
+
+    private string DispatchGoal(string text)
+    {
+        if (discussion != null && (discussion.Room != activeConversationId || discussion.Age.Elapsed.TotalMinutes >= 15)) discussion = null;
+        if (!CanDispatch()) return null;
+        if (discussion != null && IsConfirmation(text)) return discussion.Goal;
+        return DirectGoal(text);
+    }
+
+    private async Task SendMessageAsync(string mode = null)
+    {
+        if (stopping || handingOff || mutating || !connected) return;
         var target = recipientBox.SelectedItem as Recipient;
         long conversationId = activeConversationId;
         List<PendingAttachment> attachments;
@@ -2375,15 +2811,45 @@ internal sealed class ChatForm : Form
         ReplyTarget reply = ReplyTargetFor(conversationId);
         if (attachments == null || attachments.Count == 0)
         {
-            await MutateAsync("api/messages", new { text = text, to = target.Id, conversationId = conversationId, replyTo = reply == null ? (long?)null : reply.Id }, "消息已发送。", delegate(Dictionary<string, object> result)
+            if (!String.IsNullOrEmpty(mode) && (!CanDispatch() || text.TrimStart().StartsWith("/"))) return;
+            string goal = mode == "" ? null : DispatchGoal(text);
+            bool confirm = IsConfirmation(text);
+            Discussion confirmation = confirm && goal != null ? discussion : null;
+            string proposal = mode == null && goal == null && CanDispatch() ? DiscussionGoal(text) : null;
+            string prefix = confirm && confirmation == null ? "" : mode ?? (goal == null ? "" : TaskPrefix(goal));
+            string wire = prefix + (goal ?? text);
+            if (wire.Length > 8000) { SetStatus("任务目标过长，请缩短后重试。", true); return; }
+            string clientId = Guid.NewGuid().ToString("N");
+            if (confirmation == null) discussion = null;
+            await MutateAsync("api/messages", new { text = wire, to = target.Id, conversationId = conversationId, replyTo = reply == null ? (long?)null : reply.Id, clientMessageId = clientId }, prefix == "" ? "消息已发送。" : "任务已提交。", delegate(Dictionary<string, object> result)
             {
+                object raw;
+                var sent = result.TryGetValue("message", out raw) ? raw as Dictionary<string, object> : null;
+                if (proposal != null && CanDispatch() && !handingOff && activeConversationId == conversationId && sent != null &&
+                    Number(sent, "id") > 0 && Number(sent, "conversationId") == conversationId && Value(sent, "from") == "admin" &&
+                    Value(sent, "clientMessageId") == clientId && Value(sent, "text") == text && Value(sent, "kind") == "message" &&
+                    Value(sent, "to") == "" && Value(sent, "replyTo") == "" && Value(sent, "editedAt") == "")
+                    discussion = new Discussion { Room = conversationId, MessageId = Number(sent, "id"), Goal = proposal };
                 if (activeConversationId == conversationId) { if (messageInput.Text == text) messageInput.Clear(); }
                 else { ConversationDraft draft; if (drafts.TryGetValue(conversationId, out draft) && draft.Text == text) draft.Text = ""; }
                 ClearSentReply(conversationId, reply);
-            });
+            }, delegate {
+                if (activeConversationId != conversationId || handingOff) return false;
+                if (prefix != "" || proposal != null)
+                {
+                    if (!CanDispatch()) return false;
+                    if (confirmation != null && (discussion != confirmation || DispatchGoal(text) == null))
+                    {
+                        SetStatus("待确认的目标已失效，请重新发送明确目标。", true);
+                        return false;
+                    }
+                }
+                discussion = null;
+                return true;
+            }, confirmation != null);
             return;
         }
-        if (stopping || mutating || !connected) return;
+        discussion = null;
         mutating = true;
         UpdateButtons();
         bool entered = false, applied = false, requestInFlight = false;
@@ -2413,7 +2879,7 @@ internal sealed class ChatForm : Form
                 ids.Add(attachment.Id);
             }
             requestInFlight = true;
-            await RequestAsync("api/messages", new { text = text, to = target.Id, conversationId = conversationId, attachmentIds = ids, replyTo = reply == null ? (long?)null : reply.Id });
+            await RequestAsync("api/messages", new { text = text, to = target.Id, conversationId = conversationId, attachmentIds = ids, replyTo = reply == null ? (long?)null : reply.Id, clientMessageId = Guid.NewGuid().ToString("N") });
             requestInFlight = false;
             applied = true;
             attachmentDrafts.Remove(conversationId);
@@ -2534,7 +3000,7 @@ internal sealed class ChatForm : Form
         }
     }
 
-    private async Task MutateAsync(string path, object body, string success, Action<Dictionary<string, object>> committed)
+    private async Task MutateAsync(string path, object body, string success, Action<Dictionary<string, object>> committed, Func<bool> stillCurrent = null, bool refreshFirst = false)
     {
         if (stopping || handingOff || mutating || !connected) return;
         mutating = true;
@@ -2544,6 +3010,18 @@ internal sealed class ChatForm : Form
         {
             await requestGate.WaitAsync(closing.Token);
             entered = true;
+            if (refreshFirst)
+            {
+                // Recheck edits, tasks, authorization and other admin sends before consuming the preview.
+                try { await LoadStateAsync(); }
+                catch (Exception ex)
+                {
+                    connected = false;
+                    if (!stopping) SetStatus("确认前同步失败，未提交任务 · " + FriendlyError(ex), true);
+                    return;
+                }
+            }
+            if (stillCurrent != null && (!connected || !stillCurrent())) return;
             SetStatus("正在提交操作…", false);
             Dictionary<string, object> result = await RequestAsync(path, body);
             applied = true;
@@ -2579,22 +3057,52 @@ internal sealed class ChatForm : Form
         try { File.AppendAllText(Path.Combine(Application.StartupPath, "perf.log"), DateTime.Now.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture) + " " + message + Environment.NewLine); } catch { }
     }
 
+    private void ClearMessageRows()
+    {
+        messageHistory.SuspendLayout();
+        try
+        {
+            foreach (MessageRow row in messageRows) row.Dispose();
+            messageRows.Clear();
+            if (olderHistoryButton != null) { olderHistoryButton.Dispose(); olderHistoryButton = null; }
+            messageHistory.AutoScrollMinSize = Size.Empty;
+            messageHistory.AutoScrollPosition = Point.Empty;
+            messageHistory.AccessibleName = "尚无消息，发送第一条消息开始协作。";
+            hiddenMessages = 0;
+            messagesPendingLayout = false;
+            followPending = false;
+        }
+        finally { messageHistory.ResumeLayout(true); }
+        messageHistory.Invalidate();
+    }
+
     private void ResetMessageView()
     {
-        foreach (MessageRow row in messageRows)
-        {
-            messageHistory.Controls.Remove(row);
-            row.Dispose();
-        }
-        messageRows.Clear();
+        ClearMessageRows();
         cursor = 0;
-        hiddenMessages = 0;
         browsingHistory = false;
-        messageCount = 0;
-        transcript.Length = 0;
-        pendingOwnMessage = false;
-        messagesPendingLayout = false;
-        messageHistory.AccessibleName = "";
+        unreadBelow = messageCount = 0;
+        UpdateReadingStatus();
+    }
+
+    private void ReplacePage(List<Dictionary<string, object>> rows, long earliest, bool history, bool bottom)
+    {
+        ClearMessageRows();
+        long savedCursor = cursor;
+        int savedCount = messageCount;
+        browsingHistory = history;
+        suppressAttention = true;
+        cursor = 0;
+        try { AppendMessages(rows); }
+        finally
+        {
+            suppressAttention = false;
+            cursor = savedCursor;
+            messageCount = savedCount;
+            messagesPendingLayout = followPending = false;
+        }
+        hiddenMessages = rows.Count > 0 && (earliest <= 0 || Number(rows[0], "id") > earliest) ? 1 : 0;
+        LayoutMessages(bottom);
     }
 
     private async Task SetPinnedAsync(long messageId, bool pinned)
@@ -2665,7 +3173,42 @@ internal sealed class ChatForm : Form
         await MutateAsync("api/admin/messages/" + messageId.ToString(CultureInfo.InvariantCulture) + "/delete", new { }, "消息已删除。", null);
     }
 
-private async Task LoadStateAsync()
+    // Re-read the same window on edits/deletes, not the entire conversation. Revisions are
+    // global, so most of these checks need no control changes at all.
+    private async Task RefreshMessagePageAsync(long conversationId)
+    {
+        if (messageRows.Count == 0) return;
+        MessageRow last = messageRows[messageRows.Count - 1];
+        var page = await RequestAsync("api/messages?conversationId=" + conversationId.ToString(CultureInfo.InvariantCulture) +
+            "&before=" + (last.Id + 1).ToString(CultureInfo.InvariantCulture) + "&limit=" + messageRows.Count.ToString(CultureInfo.InvariantCulture), null);
+        if (conversationId != activeConversationId || Number(page, "conversationId") != conversationId || last.IsDisposed) return;
+        var rows = new List<Dictionary<string, object>>();
+        foreach (var data in Rows(page, "messages"))
+        {
+            if (Number(data, "conversationId") != conversationId) throw new ChatClientException("历史消息所属对话不一致。");
+            rows.Add(data);
+        }
+        bool changed = rows.Count != messageRows.Count;
+        for (int i = 0; !changed && i < rows.Count; i++)
+            changed = messageRows[i].Id != Number(rows[i], "id") || messageRows[i].MessageText != Value(rows[i], "text") ||
+                messageRows[i].Edited != !String.IsNullOrEmpty(Value(rows[i], "editedAt"));
+        if (!changed) return;
+        bool follow = !browsingHistory && messageHistory.AtBottom;
+        var anchor = messageRows.Find(delegate(MessageRow row) { return row.Bottom > 0; });
+        int top = anchor == null ? 0 : anchor.Top;
+        bool expanded = anchor != null && anchor.Expanded;
+        ReplacePage(rows, Number(page, "earliest_available_id"), browsingHistory && rows.Count > 0, follow);
+        if (rows.Count == 0) { cursor = 0; messageCount = 0; return; }
+        if (follow || anchor == null) return;
+        var restored = messageRows.Find(delegate(MessageRow row) { return row.Id >= anchor.Id; });
+        if (restored == null) restored = messageRows[messageRows.Count - 1];
+        if (expanded && restored.Id == anchor.Id) restored.Expand();
+        int offset = Math.Max(top, 1 - restored.Height);
+        messageHistory.AutoScrollPosition = new Point(0, Math.Max(0, restored.Top - messageHistory.AutoScrollPosition.Y - offset));
+        UpdateReadingStatus();
+    }
+
+    private async Task LoadStateAsync()
     {
         var perf = Stopwatch.StartNew();
         // After the first load the window only needs a change hint, not the 200-message payload.
@@ -2674,16 +3217,17 @@ private async Task LoadStateAsync()
         PerfLog("phase state=" + perf.ElapsedMilliseconds.ToString(CultureInfo.InvariantCulture));
         RenderState(state);
         long revision = state.ContainsKey("messageRevision") ? Number(state, "messageRevision") : 0;
-        bool revisionReload = lastMessageRevision >= 0 && revision != lastMessageRevision;
-        if (revisionReload) ResetMessageView();
+        if (lastMessageRevision >= 0 && revision != lastMessageRevision)
+        {
+            discussion = null;
+            await RefreshMessagePageAsync(activeConversationId);
+        }
         lastMessageRevision = revision;
         await RefreshAvatarsAsync(state);
-        await RefreshLeaderboardAsync(false);
         PerfLog("phase render=" + perf.ElapsedMilliseconds.ToString(CultureInfo.InvariantCulture));
         long conversationId = activeConversationId;
         long latestMessageId = state.ContainsKey("latestMessageId") ? Number(state, "latestMessageId") : Int64.MaxValue;
-        if (revisionReload && latestMessageId > 0 && latestMessageId != Int64.MaxValue) cursor = Math.Max(0L, latestMessageId - 200);
-        long snapshotLastId = revisionReload && latestMessageId != Int64.MaxValue ? Math.Max(cursor, latestMessageId) : cursor;
+        long snapshotLastId = cursor;
         var stateMessages = new List<Dictionary<string, object>>();
         foreach (Dictionary<string, object> item in Rows(state, "messages"))
         {
@@ -2698,23 +3242,28 @@ private async Task LoadStateAsync()
             int tailStart = Math.Max(0, stateMessages.Count - 20);
             AppendMessages(stateMessages.GetRange(tailStart, stateMessages.Count - tailStart));
             cursor = snapshotLastId;
-            if (messageRows.Count > 0) hiddenMessages = Math.Max(1, hiddenMessages);
             hiddenMessages += tailStart;
             PerfLog("phase append=" + perf.ElapsedMilliseconds.ToString(CultureInfo.InvariantCulture));
         }
         // External conversation switch uses a lightweight state without messages: start from the newest page
         // instead of replaying history from the oldest message.
-        if (!revisionReload && cursor == 0 && stateMessages.Count == 0 && latestMessageId > 0 && latestMessageId != Int64.MaxValue)
+        if (cursor == 0 && stateMessages.Count == 0 && latestMessageId > 0 && latestMessageId != Int64.MaxValue)
         {
-            cursor = Math.Max(0L, latestMessageId - 200);
-            snapshotLastId = Math.Max(cursor, latestMessageId);
+            var tail = await RequestAsync("api/messages?conversationId=" + conversationId.ToString(CultureInfo.InvariantCulture) +
+                "&before=" + (latestMessageId + 1).ToString(CultureInfo.InvariantCulture) + "&limit=20", null);
+            if (conversationId != activeConversationId || Number(tail, "conversationId") != conversationId) throw new ChatClientException("对话已变化，正在等待重新同步。");
+            foreach (var data in Rows(tail, "messages"))
+            {
+                if (Number(data, "conversationId") != conversationId) throw new ChatClientException("历史消息所属对话不一致。");
+                stateMessages.Add(data);
+            }
+            ReplacePage(stateMessages, Number(tail, "earliest_available_id"), false, true);
+            messageCount = stateMessages.Count;
+            cursor = latestMessageId;
         }
         // State contains only the latest 200 messages; traverse this conversation's independent cursor stream.
         // latestMessageId skips the round trip entirely while the conversation is idle.
         latestMessageId = Math.Max(latestMessageId, snapshotLastId);
-        if (revisionReload) suppressAttention = true;
-        try
-        {
         if (latestMessageId > cursor)
         {
             do
@@ -2726,22 +3275,19 @@ private async Task LoadStateAsync()
                     if (Number(row, "conversationId") != conversationId) throw new ChatClientException("消息所属对话不一致，已停止载入。");
                 long previousCursor = cursor;
                 long next = Number(page, "cursor");
-                int added = browsingHistory ? 0 : AppendMessages(Rows(page, "messages"));
+                int added = AppendMessages(Rows(page, "messages"));
                 if (next < cursor || (added > 0 && next <= cursor)) throw new ChatClientException("消息游标未推进，已保留现有历史。");
                 cursor = next;
-                if (next <= previousCursor || cursor >= snapshotLastId || (!browsingHistory && added == 0)) break;
+                if (next <= previousCursor || cursor >= latestMessageId || added == 0) break;
                 SetStatus("正在载入完整历史 · " + messageCount + " 条", false);
                 await Task.Yield();
                 closing.Token.ThrowIfCancellationRequested();
             } while (true);
         }
-        }
-        finally { if (revisionReload) suppressAttention = false; }
         if (messagesPendingLayout)
         {
-            bool followAll = messageHistory.AtBottom || pendingOwnMessage;
-            messagesPendingLayout = false;
-            pendingOwnMessage = false;
+            bool followAll = followPending;
+            messagesPendingLayout = followPending = false;
             PerfLog("phase prelayout=" + perf.ElapsedMilliseconds.ToString(CultureInfo.InvariantCulture));
             LayoutMessages(followAll);
             PerfLog("phase layout=" + perf.ElapsedMilliseconds.ToString(CultureInfo.InvariantCulture));
@@ -2792,13 +3338,9 @@ private async Task LoadStateAsync()
                 if (!retainedConversations.Contains(stale)) { conversationSeen.Remove(stale); conversationUnread.Remove(stale); conversationLatest.Remove(stale); }
             if (title == null) throw new ChatClientException("当前对话不在历史列表中，请等待重新同步。");
             conversationCount = conversationRows.Count;
-            hoverConversationIndex = -1;
-            hoverConversationDelete = false;
-            suppressConversationSelection = false;
             ReconcileList(conversationList, conversationRows);
             ApplyConversation(selectedId, title);
             SelectConversationRow();
-            conversationList.Invalidate();
             registrationOpen = state.ContainsKey("registrationOpen") && Convert.ToBoolean(state["registrationOpen"], CultureInfo.InvariantCulture);
             registrationButton.Text = registrationOpen ? "关闭新成员登记" : "开启新成员登记";
             registrationButton.AccessibleName = registrationButton.Text;
@@ -2848,8 +3390,10 @@ private async Task LoadStateAsync()
             }
             string summary = visibleAgents.Count == 0 ? "暂无成员 · 开启登记后等待申请" : "已批准 " + active + " · 待审批 " + pending + " · 已禁言 " + mutedCount;
             if (memberSummary.Text != summary) memberSummary.Text = summary;
-            string subtitle = "对话 #" + selectedId.ToString(CultureInfo.InvariantCulture) + "  /  " + active + " 位可协作成员" + (mutedCount > 0 ? " · " + mutedCount + " 人禁言" : "") + (thinkingCount > 0 ? " · " + thinkingCount + " 人思考中" : "") + (generatingCount > 0 ? " · " + generatingCount + " 人生成中" : "") + "  /  " + (registrationOpen ? "登记开放" : "登记关闭") + "  /  管理员视图";
-            if (groupSubtitle.Text != subtitle) groupSubtitle.Text = subtitle;
+            string subtitle = "对话 #" + selectedId + "   ·   " + active + " 位可协作" + (thinkingCount > 0 ? "   ·   " + thinkingCount + " 位思考中" : "") + (generatingCount > 0 ? "   ·   " + generatingCount + " 位生成中" : "");
+            RenderTaskState(state);
+            conversationSummary = subtitle;
+            UpdateConversationSummary();
             object pinnedObject;
             Dictionary<string, object> pinned = state.TryGetValue("pinnedMessage", out pinnedObject) ? pinnedObject as Dictionary<string, object> : null;
             pinnedMessageId = pinned == null ? 0 : Number(state, "pinnedMessageId");
@@ -2885,29 +3429,48 @@ private async Task LoadStateAsync()
 
     private void DrawConversationSubItem(object sender, DrawListViewSubItemEventArgs e)
     {
-        if (e.ColumnIndex == 0)
-        {
-            e.DrawDefault = true;
-            return;
-        }
         bool selected = e.Item.Selected;
         bool hovered = e.ItemIndex == hoverConversationIndex;
         bool canDelete = conversationCount > 1 && !mutating;
-        Color back = selected ? Color.FromArgb(13, 148, 136) : hovered ? Color.FromArgb(234, 246, 244) : Color.FromArgb(250, 252, 254);
-        if (HighContrast) back = selected || hovered ? SystemColors.Highlight : SystemColors.Window;
-        using (var brush = new SolidBrush(back)) e.Graphics.FillRectangle(brush, e.Bounds);
-        if (hovered && hoverConversationDelete && canDelete && !HighContrast)
+        bool danger = hovered && hoverConversationDelete && canDelete;
+        int split = conversationList.Columns[0].Width;
+        int right = split + conversationList.Columns[1].Width;
+        var row = new Rectangle(0, e.Bounds.Top, right, e.Bounds.Height);
+        var cell = new Rectangle(e.ColumnIndex == 0 ? 0 : split, row.Top, e.ColumnIndex == 0 ? split : right - split, row.Height);
+        Color text = selected ? Color.FromArgb(5, 98, 91) : ink;
+        Color back = selected ? Color.FromArgb(221, 242, 238) : Color.FromArgb(238, 243, 248);
+        if (HighContrast) { back = SystemColors.Highlight; text = selected || hovered ? SystemColors.HighlightText : SystemColors.WindowText; }
+        var g = e.Graphics;
+        GraphicsState state = g.Save();
+        try
         {
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            using (GraphicsPath path = RoundedPath(e.Bounds, Scaled(8)))
-            using (var fill = new SolidBrush(Color.FromArgb(250, 228, 222)))
+            // Both native subitems paint their slice of the same rounded selection.
+            g.SetClip(cell, CombineMode.Intersect);
+            using (var brush = new SolidBrush(conversationList.BackColor)) g.FillRectangle(brush, cell);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            if (selected || hovered)
             {
-                e.Graphics.FillPath(fill, path);
+                using (var path = RoundedPath(Rectangle.Inflate(row, -1, -Scaled(2)), Scaled(9)))
+                using (var brush = new SolidBrush(back)) g.FillPath(brush, path);
             }
+            if (e.ColumnIndex == 0)
+            {
+                var label = Rectangle.Inflate(cell, -Scaled(9), 0);
+                TextRenderer.DrawText(g, e.Item.Text, conversationList.Font, label, text, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+                if (conversationList.Focused && e.Item.Focused) ControlPaint.DrawFocusRectangle(g, Rectangle.Inflate(cell, -Scaled(5), -Scaled(5)));
+                return;
+            }
+            if (danger && !HighContrast)
+            {
+                int side = Math.Min(Scaled(26), cell.Height - 2);
+                var hit = new Rectangle(cell.Left + (cell.Width - side) / 2, cell.Top + (cell.Height - side) / 2, side, side);
+                using (var path = RoundedPath(hit, Scaled(7)))
+                using (var fill = new SolidBrush(Color.FromArgb(255, 232, 230))) g.FillPath(fill, path);
+            }
+            Color glyph = !canDelete ? Color.FromArgb(151, 169, 175) : danger ? Color.FromArgb(169, 48, 44) : muted;
+            DrawConversationDeleteGlyph(g, cell, HighContrast ? (canDelete ? text : SystemColors.GrayText) : glyph);
         }
-        Color glyph = !canDelete ? Color.FromArgb(196, 207, 216) : hovered && hoverConversationDelete ? Color.FromArgb(166, 72, 60) : selected ? Color.White : Color.FromArgb(150, 162, 173);
-        if (HighContrast) glyph = !canDelete ? SystemColors.GrayText : selected || hovered ? SystemColors.HighlightText : SystemColors.WindowText;
-        DrawConversationDeleteGlyph(e.Graphics, e.Bounds, glyph);
+        finally { g.Restore(state); }
     }
 
     // 垃圾桶图标：桶身、桶盖、提手全部用 GraphicsPath 绘制，始终居中在对话行右侧 gutter 内。
@@ -3102,12 +3665,12 @@ private async Task LoadStateAsync()
         layingOutMembers = true;
         try
         {
-            int width = Math.Max(140, memberList.ClientSize.Width - Scaled(12));
-            int gap = Scaled(8);
+            int gap = Scaled(6);
             int content = 0;
             foreach (Control control in memberList.Controls) content += control.Height + gap;
             memberContentHeight = Math.Max(0, content - gap);
             int limit = Math.Max(0, memberContentHeight - memberList.ClientSize.Height);
+            int width = Math.Max(140, memberList.ClientSize.Width - (limit > 0 ? Scaled(12) : 0));
             if (memberScrollOffset > limit) memberScrollOffset = limit;
             if (memberScrollOffset < 0) memberScrollOffset = 0;
             int y = -memberScrollOffset;
@@ -3152,6 +3715,18 @@ private async Task LoadStateAsync()
 
     private static void ReconcileList(ListView list, List<string[]> rows)
     {
+        if (list.Items.Count == rows.Count)
+        {
+            bool unchanged = true;
+            for (int i = 0; unchanged && i < rows.Count; i++)
+            {
+                var item = list.Items[i];
+                var row = rows[i];
+                unchanged = item.Name == row[0] && item.SubItems.Count == row.Length - 1;
+                for (int j = 1; unchanged && j < row.Length; j++) unchanged = item.SubItems[j - 1].Text == row[j];
+            }
+            if (unchanged) return;
+        }
         string selected = list.SelectedItems.Count == 0 ? null : list.SelectedItems[0].Name;
         string top = list.TopItem == null ? null : list.TopItem.Name;
         var retained = new HashSet<string>();
@@ -3271,26 +3846,41 @@ private async Task LoadStateAsync()
         finally { activeRequests--; }
     }
 
-    private async Task SaveAttachmentAsync(string id, string name)
+    private async Task SaveAttachmentAsync(string id, string name, Form owner = null)
     {
         try
         {
-            using (var dialog = new SaveFileDialog { FileName = System.IO.Path.GetFileName(name), Title = "保存附件" })
+            string suggested = System.Text.RegularExpressions.Regex.IsMatch(name, @"(?i)^(?!(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$))[\p{L}\p{N}_-][\p{L}\p{N}_. -]{0,150}\.[a-z0-9]{1,10}$") ? name : "attachment.txt";
+            using (var dialog = new SaveFileDialog { FileName = suggested, Title = "保存附件", RestoreDirectory = true })
             {
-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                if (dialog.ShowDialog(owner ?? this) != DialogResult.OK) return;
                 byte[] bytes = await DownloadAttachmentAsync(id, closing.Token);
                 string path = dialog.FileName;
-                await Task.Run(delegate { File.WriteAllBytes(path, bytes); });
+                bool saved = false;
+                try {
+                    await Task.Run(delegate {
+                        if (String.Equals(Path.GetFullPath(path), locationIndex, StringComparison.OrdinalIgnoreCase)) throw new IOException("请选择其他文件名。");
+                        File.WriteAllBytes(path, bytes);
+                        saved = true;
+                        using (var sha = System.Security.Cryptography.SHA256.Create())
+                            File.AppendAllText(locationIndex, id + "\t" + HashText(sha.ComputeHash(bytes)) + "\t" + path + Environment.NewLine);
+                    });
+                } catch (Exception ex) {
+                    if (!saved) throw;
+                    MessageBox.Show(owner ?? this, "文件已保存到 " + path + "，但无法记录位置：" + FriendlyError(ex), "保存附件", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                SetStatus("已保存到 " + path, false);
             }
         }
-        catch (Exception ex) { if (!stopping) MessageBox.Show(this, FriendlyError(ex), "保存附件", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        catch (Exception ex) { if (!stopping) MessageBox.Show(owner ?? this, FriendlyError(ex), "保存附件", MessageBoxButtons.OK, MessageBoxIcon.Error); }
     }
 
 
 
     private async Task ShowHistoryPageAsync(bool latest)
     {
-        if (loadingHistory || stopping || activeConversationId <= 0 || messageRows.Count == 0) return;
+        if (loadingHistory || stopping || activeConversationId <= 0 || (!latest && messageRows.Count == 0)) return;
         long conversationId = activeConversationId;
         long boundary;
         if (latest)
@@ -3301,7 +3891,7 @@ private async Task LoadStateAsync()
         else if (!Int64.TryParse(messageRows[0].Name.Substring("Message_".Length), out boundary)) return;
         loadingHistory = true;
         if (olderHistoryButton != null) olderHistoryButton.Enabled = false;
-        if (newerHistoryButton != null) newerHistoryButton.Enabled = false;
+        jumpLatest.Enabled = false;
         bool entered = false;
         try
         {
@@ -3329,19 +3919,7 @@ private async Task LoadStateAsync()
                 SetStatus("已经是最早的消息。", false);
                 return;
             }
-            foreach (MessageRow row in messageRows) { messageHistory.Controls.Remove(row); row.Dispose(); }
-            messageRows.Clear();
-            long savedCursor = cursor;
-            int savedCount = messageCount, transcriptLength = transcript.Length;
-            suppressAttention = true;
-            cursor = 0;
-            try { AppendMessages(rows); }
-            finally { cursor = savedCursor; messageCount = savedCount; transcript.Length = transcriptLength; messageHistory.AccessibleName = transcript.ToString(); pendingOwnMessage = false; messagesPendingLayout = false; }
-            browsingHistory = !latest;
-            long earliest = Number(page, "earliest_available_id");
-            hiddenMessages = rows.Count > 0 && (earliest <= 0 || Number(rows[0], "id") > earliest) ? 1 : 0;
-            LayoutMessages(latest);
-            if (!latest) messageHistory.AutoScrollPosition = Point.Empty;
+            ReplacePage(rows, Number(page, "earliest_available_id"), !latest, latest);
             SetStatus(latest ? "已返回最新消息。" : "正在查看较早消息。", false);
         }
         catch (Exception ex) { if (!stopping && conversationId == activeConversationId) SetStatus("加载历史失败 · " + FriendlyError(ex), true); }
@@ -3351,22 +3929,55 @@ private async Task LoadStateAsync()
             loadingHistory = false;
             suppressAttention = false;
             if (olderHistoryButton != null) olderHistoryButton.Enabled = true;
-            if (newerHistoryButton != null) newerHistoryButton.Enabled = true;
+            jumpLatest.Enabled = true;
         }
     }
 
     private int AppendMessages(IEnumerable<Dictionary<string, object>> rows)
     {
-        int added = 0;
+        var incoming = new List<Dictionary<string, object>>();
+        foreach (var data in rows)
+        {
+            long id = Number(data, "id");
+            // Incoming messages can invalidate an outgoing proposal, never create one.
+            if (discussion != null && id > discussion.MessageId && Value(data, "from") == "admin" && Value(data, "kind") != "collaboration") discussion = null;
+            if (id > cursor) incoming.Add(data);
+        }
+        int added = incoming.Count;
+        if (added == 0) return 0;
+        bool follow = messageRows.Count == 0 || (!browsingHistory && (messagesPendingLayout ? followPending : messageHistory.AtBottom));
+        if (follow && !suppressAttention && messageRows.Exists(delegate(MessageRow row) { return row.SelectingText; })) follow = false;
+        if (connected && cursor > 0) NoteNewMessages(added);
+        messageCount += added;
+        if (!follow && !suppressAttention)
+        {
+            unreadBelow += added;
+            // Don't evict the row being read. Once the bounded live window fills, freeze
+            // this page and let the normal latest-page action catch up from the server.
+            if (browsingHistory || messageRows.Count + added > 30)
+            {
+                browsingHistory = true;
+                UpdateReadingStatus();
+                return added;
+            }
+        }
+        followPending = follow;
+        int skip = Math.Max(0, added - 30);
+        hiddenMessages += skip;
         messageHistory.SuspendLayout();
         try
         {
-            foreach (Dictionary<string, object> data in rows)
+            while (messageRows.Count + added - skip > 30)
             {
+                messageRows[0].Dispose();
+                messageRows.RemoveAt(0);
+                hiddenMessages++;
+            }
+            for (int i = skip; i < added; i++)
+            {
+                var data = incoming[i];
                 long id = Number(data, "id");
-                if (id <= cursor) continue;
                 string from = Value(data, "from"), to = Value(data, "to");
-                if (from == "admin") pendingOwnMessage = true;
                 string name = DisplayName(from), text = Value(data, "text");
                 bool routeKnown = data.ContainsKey("to");
                 bool directed = routeKnown && !String.IsNullOrEmpty(to);
@@ -3382,10 +3993,13 @@ private async Task LoadStateAsync()
                     if (mentionedNames.Count > 0) route += " · @ " + String.Join("、", mentionedNames.ToArray());
                 }
                 if (!String.IsNullOrEmpty(Value(data, "editedAt"))) route += " · 已编辑";
-                string time = DateText(Value(data, "createdAt"));
+                string created = Value(data, "createdAt");
+                DateTimeOffset sent;
+                string time = DateTimeOffset.TryParse(created, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out sent)
+                    ? sent.LocalDateTime.ToString(sent.LocalDateTime.Date == DateTime.Today ? "HH:mm:ss" : "yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) : DateText(created);
                 string avatarSvg;
                 avatarSvgByAgent.TryGetValue(from, out avatarSvg);
-                var row = new MessageRow(id, name, route, time, text, from == "admin", directed, replyTo > 0, Font, from, avatarSvg);
+                var row = new MessageRow(id, name, route, time, text, from == "admin", directed, replyTo > 0, Font, from, avatarSvg, Value(data, "kind") == "collaboration");
                 row.ReplyRequested = delegate(MessageRow source) { SetReplyTarget(source.Id, source.SenderName, source.MessageText); };
                 row.DeleteRequested = delegate(MessageRow source) { var ignored = DeleteMessageAsync(source.Id); };
                 row.EditRequested = delegate(MessageRow source) { var ignored = EditMessageAsync(source.Id, source.MessageText); };
@@ -3398,37 +4012,16 @@ private async Task LoadStateAsync()
                 }
                 messageRows.Add(row);
                 messageHistory.Controls.Add(row);
-                transcript.Append('#').Append(id).Append(' ').Append(time).Append(" · ").Append(name).Append(" · ").Append(route).AppendLine().AppendLine(text).AppendLine();
-                messageCount++;
-                added++;
             }
-            if (added > 0)
-            {
-                messagesPendingLayout = true;
-                // Hard cap before measuring: creating/measuring thousands of rows is what made
-                // opening a long conversation slow.
-                while (messageRows.Count > 30)
-                {
-                    MessageRow oldest = messageRows[0];
-                    messageRows.RemoveAt(0);
-                    messageHistory.Controls.Remove(oldest);
-                    oldest.Dispose();
-                    hiddenMessages++;
-                }
-                messageHistory.AccessibleName = transcript.ToString();
-                if (loadingOverlay != null) loadingOverlay.Visible = false;
-            }
+            newTranscript = messagesPendingLayout = true;
+            if (loadingOverlay != null) loadingOverlay.Visible = false;
         }
-        finally { messageHistory.ResumeLayout(false); messageHistory.Invalidate(); }
-        if (added > 0 && connected && !browsingHistory && !suppressAttention) NoteNewMessages(added);
+        finally { messageHistory.ResumeLayout(false); }
         return added;
     }
 
-    private bool layingOutMessages;
-    private bool layoutQueued;
-    private bool messagesPendingLayout;
-    private bool pendingOwnMessage;
-    private Label foldNotice;
+    private bool layingOutMessages, layoutQueued, messagesPendingLayout, followPending, newTranscript;
+    private bool followingTail = true;
     private int hiddenMessages;
 
     private void SafeBeginInvoke(Action action)
@@ -3437,98 +4030,117 @@ private async Task LoadStateAsync()
         try { BeginInvoke(action); } catch (InvalidOperationException) { }
     }
 
-    private void LayoutMessages(bool follow)
+    private void UpdateReadingStatus()
     {
-        if (messageHistory == null || stopping) return;
-        if (layingOutMessages) { layoutQueued = true; return; }
-        layingOutMessages = true;
-        var layoutTimer = Stopwatch.StartNew();
-        long resetMs = 0, measureMs = 0, positionMs = 0;
-        int oldScroll = -messageHistory.AutoScrollPosition.Y;
-        int width = Math.Max(260, messageHistory.ClientSize.Width - 2);
-        float scale = DeviceDpi / 96f;
-        int y = 12;
-        messageHistory.SuspendLayout();
-        try
-        {
-            messageHistory.AutoScrollPosition = Point.Empty;
-            resetMs = layoutTimer.ElapsedMilliseconds;
-            while (messageRows.Count > 30)
-            {
-                MessageRow dropped = messageRows[0];
-                messageRows.RemoveAt(0);
-                messageHistory.Controls.Remove(dropped);
-                dropped.Dispose();
-                hiddenMessages++;
-            }
-            foreach (MessageRow row in messageRows)
-            {
-                try { row.SetRowWidth(width, scale); } catch { }
-            }
-            measureMs = layoutTimer.ElapsedMilliseconds;
-            // Win32 child coordinates are 16-bit: rows below y=32767 collapse onto the same
-            // line. Keep the rendered window under 30000px and drop the oldest rows first.
-            long total = 0;
-            foreach (MessageRow row in messageRows) total += Math.Max(1, row.Height);
-            while (messageRows.Count > 1 && total + 14 > 30000)
-            {
-                int dropIndex = browsingHistory ? messageRows.Count - 1 : 0;
-                MessageRow oldest = messageRows[dropIndex];
-                total -= Math.Max(1, oldest.Height);
-                messageRows.RemoveAt(dropIndex);
-                messageHistory.Controls.Remove(oldest);
-                oldest.Dispose();
-                if (!browsingHistory) hiddenMessages++;
-            }
-            if (olderHistoryButton == null)
-            {
-                olderHistoryButton = MakeButton("OlderHistoryButton", "加载更早消息", false);
-                olderHistoryButton.Click += async delegate { await ShowHistoryPageAsync(false); };
-                messageHistory.Controls.Add(olderHistoryButton);
-                newerHistoryButton = MakeButton("LatestHistoryButton", "返回最新消息", false);
-                newerHistoryButton.Click += async delegate { await ShowHistoryPageAsync(true); };
-                messageHistory.Controls.Add(newerHistoryButton);
-            }
-            olderHistoryButton.Visible = hiddenMessages > 0;
-            newerHistoryButton.Visible = browsingHistory;
-            if (olderHistoryButton.Visible || newerHistoryButton.Visible)
-            {
-                int buttonWidth = Math.Min(150, width / 2);
-                olderHistoryButton.SetBounds(Math.Max(0, width / 2 - buttonWidth), 8, buttonWidth, 28);
-                newerHistoryButton.SetBounds(width / 2, 8, buttonWidth, 28);
-                y = 44;
-            }
-            if (foldNotice != null) foldNotice.Visible = false;
-            foreach (MessageRow row in messageRows)
-            {
-                int rowHeight = Math.Max(1, row.Height);
-                row.Location = new Point(0, y);
-                y += rowHeight;
-            }
-            messageHistory.AutoScrollMinSize = new Size(0, y + 14);
-            positionMs = layoutTimer.ElapsedMilliseconds;
-        }
-        finally
-        {
-            messageHistory.ResumeLayout(true);
-            layingOutMessages = false;
-            if (layoutQueued) { layoutQueued = false; SafeBeginInvoke(delegate { LayoutMessages(follow); }); }
-        }
-        // Scroll only after WinForms has recomputed the display rectangle and scrollbar range.
-        messageHistory.AutoScrollPosition = new Point(0, follow ? Int32.MaxValue : oldScroll);
-        messageHistory.Invalidate(true);
-        PerfLog(string.Format(CultureInfo.InvariantCulture, "layout rows={0} w={1} reset={2} measure={3} position={4} scroll={5}", messageRows.Count, width, resetMs, measureMs, positionMs, layoutTimer.ElapsedMilliseconds));
+        followingTail = !browsingHistory && messageHistory.AtBottom;
+        if (followingTail) unreadBelow = 0;
+        jumpLatest.Visible = !followingTail;
+        string text = unreadBelow == 0 ? "返回最新消息" : unreadBelow.ToString(CultureInfo.InvariantCulture) + " 条新消息 · 返回最新";
+        if (jumpLatest.Text != text) { jumpLatest.Text = text; jumpLatest.AccessibleName = text; }
+    }
+
+    private void QueueMessageLayout()
+    {
+        if (layoutQueued || layingOutMessages || stopping || messageRows.Count == 0 || !IsHandleCreated) return;
+        layoutQueued = true;
         SafeBeginInvoke(delegate
         {
-            if (!stopping) { messageHistory.Invalidate(true); messageHistory.Refresh(); }
+            if (!layoutQueued || stopping || IsDisposed) return;
+            layoutQueued = false;
+            if (messageRows.Count != 0) LayoutMessages(followingTail);
         });
     }
 
+    private void ToggleMessage(MessageRow row)
+    {
+        int top = row.Top;
+        LayoutMessages(false);
+        if (!row.IsDisposed)
+        {
+            int viewport = messageHistory.ClientSize.Height;
+            int targetTop = Math.Max(0, Math.Min(top, viewport - row.Height));
+            if (row.Top != targetTop)
+                messageHistory.AutoScrollPosition = new Point(0, Math.Max(0, -messageHistory.AutoScrollPosition.Y + row.Top - targetTop));
+        }
+        UpdateReadingStatus();
+    }
+
+    private void LayoutMessages(bool follow)
+    {
+        if (layingOutMessages || stopping) return;
+        layoutQueued = false;
+        layingOutMessages = true;
+        int scroll = -messageHistory.AutoScrollPosition.Y;
+        int? scrollTarget = null;
+        MessageRow anchor = follow ? null : messageRows.Find(delegate(MessageRow row) { return row.Bottom > 0; });
+        int anchorY = anchor == null ? 0 : anchor.Top;
+        int width = Math.Max(260, messageHistory.ClientSize.Width - 2);
+        float scale = DeviceDpi / 96f;
+        try
+        {
+            messageHistory.SuspendLayout();
+            try
+            {
+                int total = 0;
+                foreach (MessageRow row in messageRows) { row.SetRowWidth(width, scale); total += row.Height; }
+                // Native child coordinates are signed 16-bit. Trim at the far end from the reader.
+                while (messageRows.Count > 1 && total > 29800)
+                {
+                    bool dropFirst = follow || (anchor != null && messageRows[0] != anchor);
+                    int index = dropFirst ? 0 : messageRows.Count - 1;
+                    MessageRow dropped = messageRows[index];
+                    total -= dropped.Height;
+                    messageRows.RemoveAt(index);
+                    dropped.Dispose();
+                    newTranscript = true;
+                    if (dropFirst) hiddenMessages++;
+                    else browsingHistory = true;
+                }
+                int y = Scaled(8);
+                if (hiddenMessages > 0 && olderHistoryButton == null)
+                {
+                    olderHistoryButton = MakeToolbarButton("OlderHistoryButton", "加载更早消息", true, Scaled(150));
+                    olderHistoryButton.Click += async delegate { await ShowHistoryPageAsync(false); };
+                    messageHistory.Controls.Add(olderHistoryButton);
+                }
+                if (olderHistoryButton != null)
+                {
+                    olderHistoryButton.Visible = hiddenMessages > 0;
+                    if (hiddenMessages > 0)
+                    {
+                        olderHistoryButton.SetBounds((width - Scaled(150)) / 2, y - scroll, Scaled(150), Scaled(30));
+                        y += Scaled(36);
+                    }
+                }
+                StringBuilder visible = newTranscript ? new StringBuilder() : null;
+                foreach (MessageRow row in messageRows)
+                {
+                    if (row == anchor && scroll > 0) scrollTarget = y - anchorY;
+                    if (row.Top != y - scroll) row.Top = y - scroll;
+                    y += row.Height;
+                    if (visible != null) visible.Append('#').Append(row.Id).Append(' ').AppendLine(row.AccessibleName);
+                }
+                if (visible != null) { messageHistory.AccessibleName = visible.ToString(); newTranscript = false; }
+                Size extent = new Size(0, y + Scaled(6));
+                if (messageHistory.AutoScrollMinSize != extent) messageHistory.AutoScrollMinSize = extent;
+            }
+            finally { messageHistory.ResumeLayout(true); }
+            int target = follow ? messageHistory.AutoScrollMinSize.Height : scrollTarget ?? scroll;
+            target = Math.Max(0, Math.Min(target, messageHistory.AutoScrollMinSize.Height - messageHistory.ClientSize.Height));
+            if (-messageHistory.AutoScrollPosition.Y != target) messageHistory.AutoScrollPosition = new Point(0, target);
+            UpdateReadingStatus();
+        }
+        finally { layingOutMessages = false; }
+        if (width != Math.Max(260, messageHistory.ClientSize.Width - 2)) QueueMessageLayout();
+    }
 
     private void UpdateButtons()
     {
         if (registrationButton == null || sendButton == null) return;
         bool ready = connected && !mutating && !stopping;
+        tasksButton.Enabled = taskSnapshotReady && !stopping;
+        resultsButton.Enabled = taskSnapshotReady && hasResults && ready;
+        UpdateTaskButtons();
         newConversationButton.Enabled = ready;
         conversationList.Enabled = ready;
         messageInput.ReadOnly = mutating || activeConversationId <= 0;
@@ -3545,39 +4157,97 @@ private async Task LoadStateAsync()
         bulkApproveButton.Enabled = ready && pendingMembers > 0;
         bulkRevokeButton.Enabled = ready && visibleMembers > 0;
         Recipient recipient = recipientBox.SelectedItem as Recipient;
+        bool broadcast = recipient != null && recipient.Id == null;
+        commandButton.Visible = broadcast;
+        commandButton.Enabled = ready && activeConversationId > 0;
         List<PendingAttachment> pending;
         int attachmentCount = attachmentDrafts.TryGetValue(activeConversationId, out pending) ? pending.Count : 0;
         attachmentButton.Enabled = ready && activeConversationId > 0;
+        clearAttachmentButton.Visible = attachmentCount > 0;
         clearAttachmentButton.Enabled = !mutating && !stopping && attachmentCount > 0;
-        if (attachmentCount == 0)
-        {
-            attachmentLabel.Text = "回车发送 / Ctrl+回车换行";
-            attachmentLabel.AccessibleName = attachmentLabel.Text;
-            attachmentLabel.AccessibleDescription = "尚未选择附件";
-            attachmentToolTip.SetToolTip(attachmentLabel, "");
-        }
-        else
+        attachmentLabel.Cursor = attachmentCount > 0 ? Cursors.Hand : Cursors.Default;
+        if (attachmentCount > 0)
         {
             var names = new List<string>();
             foreach (PendingAttachment item in pending) names.Add(System.IO.Path.GetFileName(item.Path));
             string allNames = String.Join("\r\n", names.ToArray());
-            attachmentLabel.Text = "附件：" + String.Join("、", names.ToArray());
+            attachmentLabel.AutoEllipsis = true;
+            attachmentLabel.Text = attachmentCount + " 个附件 · " + String.Join("、", names.ToArray());
             attachmentLabel.AccessibleName = "已选择 " + attachmentCount + " 个附件：" + String.Join("、", names.ToArray());
             attachmentLabel.AccessibleDescription = "点击查看全部文件名；右键清除附件草稿";
             attachmentToolTip.SetToolTip(attachmentLabel, allNames);
         }
-        sendButton.Enabled = ready && activeConversationId > 0 && recipient != null && recipient.Available && (!String.IsNullOrWhiteSpace(messageInput.Text) || attachmentCount > 0);
+        UpdateSendButton();
+    }
+
+    private void UpdateComposeHint()
+    {
+        if (sendButton != null) UpdateComposeHint(DispatchGoal(messageInput.Text));
+    }
+
+    private void UpdateComposeHint(string goal)
+    {
+        List<PendingAttachment> pending;
+        bool hasAttachments = attachmentDrafts.TryGetValue(activeConversationId, out pending) && pending.Count > 0;
+        var recipient = recipientBox.SelectedItem as Recipient;
+        bool broadcast = recipient != null && recipient.Id == null;
+        if (goal == null && discussion != null && CanDispatch() && messageInput.TextLength == 0) goal = discussion.Goal;
+        string preview = goal == null ? null : (messageInput.TextLength == 0 ? "待确认：" : "任务：") + goal;
+        if (attachmentToolTip.GetToolTip(sendButton) != (preview ?? "")) attachmentToolTip.SetToolTip(sendButton, preview);
+        sendButton.AccessibleDescription = preview;
+        if (hasAttachments) return;
+        if (goal != null)
+        {
+            attachmentLabel.ShowKeys = false;
+            attachmentLabel.AutoEllipsis = true;
+            attachmentLabel.Text = attachmentLabel.AccessibleName = preview;
+            attachmentLabel.AccessibleDescription = goal;
+            if (attachmentToolTip.GetToolTip(attachmentLabel) != preview) attachmentToolTip.SetToolTip(attachmentLabel, preview);
+            return;
+        }
+        string hint = broadcast ? "回车发送 · Ctrl+回车换行" : "定向发送 · 协作指令仅适用于广播";
+        attachmentLabel.ShowKeys = broadcast;
+        string shortHint = broadcast ? "回车发送" : "定向发送";
+        attachmentLabel.AutoEllipsis = false;
+        int width = attachmentLabel.ClientSize.Width;
+        attachmentLabel.Text = width >= TextRenderer.MeasureText(hint, attachmentLabel.Font).Width ? hint :
+            width >= TextRenderer.MeasureText(shortHint, attachmentLabel.Font).Width ? shortHint : "";
+        attachmentLabel.AccessibleName = hint;
+        attachmentLabel.AccessibleDescription = "尚未选择附件";
+        if (attachmentToolTip != null) attachmentToolTip.SetToolTip(attachmentLabel, null);
+    }
+
+    private void UpdateSendButton()
+    {
+        var recipient = recipientBox.SelectedItem as Recipient;
+        List<PendingAttachment> pending;
+        bool eligible = CanDispatch();
+        if (!connected) discussion = null;
+        string goal = DispatchGoal(messageInput.Text);
+        string prefix = goal == null ? "" : TaskPrefix(goal);
+        UpdateComposeHint(goal);
+        string caption = prefix == "" ? "发送" : prefix == "/任务 " ? "发任务" : "网页实测";
+        if (sendButton.Text != caption) sendButton.Text = sendButton.AccessibleName = caption;
+        ((HintBox)messageInput).Hint = eligible ? "输入消息或直接说目标，例如：帮我写一份上线清单" : "输入消息，@ 提及成员";
+        sendButton.Enabled = connected && !mutating && !stopping && activeConversationId > 0 && recipient != null && recipient.Available &&
+            (!String.IsNullOrWhiteSpace(messageInput.Text) || (attachmentDrafts.TryGetValue(activeConversationId, out pending) && pending.Count > 0));
     }
 
     private void MarkUncertainOperation()
     {
         uncertainOperation = true;
         uncertaintyRevision++;
-        if (confirmUncertainButton != null) confirmUncertainButton.Enabled = true;
+        if (confirmUncertainButton != null) confirmUncertainButton.Visible = confirmUncertainButton.Enabled = true;
     }
 
     private void SetStatus(string text, bool error)
     {
+        if (error && !connected)
+        {
+            progressReport.Text = taskSnapshotReady ? "仅显示上次同步数据" : "未连接";
+            if (!taskSnapshotReady) progressTitle.Text = "无法同步任务";
+            if (taskDialog != null) taskDialogTitle.Text = "连接异常，显示上次同步数据 · " + groupTitle.Text;
+        }
         statusLabel.Text = text;
         statusLabel.AccessibleName = text;
         statusLabel.ForeColor = HighContrast ? SystemColors.ControlText : error ? Color.FromArgb(177, 50, 40) : muted;
@@ -3794,7 +4464,7 @@ private async Task LoadStateAsync()
             Margin = Padding.Empty;
             Height = Dpi(84);
             memberName = new Label { AutoEllipsis = true, UseMnemonic = false, BackColor = Color.White, ForeColor = Color.FromArgb(27, 43, 62), Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleLeft };
-            modelName = new Label { AutoEllipsis = true, UseMnemonic = false, BackColor = Color.White, ForeColor = Color.FromArgb(118, 133, 148), Font = new Font("Microsoft YaHei UI", 8F), TextAlign = ContentAlignment.MiddleLeft };
+            modelName = new Label { AutoEllipsis = true, UseMnemonic = false, BackColor = Color.White, ForeColor = Color.FromArgb(80, 100, 120), Font = new Font("Microsoft YaHei UI", 8.5F), TextAlign = ContentAlignment.MiddleLeft };
             activityLabel = new Label { AutoEllipsis = true, UseMnemonic = false, BackColor = Color.White, ForeColor = Color.FromArgb(118, 133, 148), Font = new Font("Microsoft YaHei UI", 8F), TextAlign = ContentAlignment.MiddleRight, Visible = false, AccessibleName = "当前状态" };
             memberAvatar = new AvatarBadge { Font = new Font("Microsoft YaHei UI", 8F, FontStyle.Bold) };
             badge = new PillLabel();
@@ -3838,10 +4508,10 @@ private async Task LoadStateAsync()
             memberAvatar.SetAvatar(SvgAvatar.Get(avatarSvg, Dpi(24)));
             memberName.Text = name;
             memberName.AccessibleName = name;
-            modelName.Text = "模型 · " + (String.IsNullOrWhiteSpace(model) ? "未声明" : model);
-            modelName.AccessibleName = modelName.Text;
+            modelName.Text = String.IsNullOrWhiteSpace(model) ? "未声明模型" : model;
+            modelName.AccessibleName = "模型：" + modelName.Text;
             string activityText = "";
-            Color activityColor = Color.FromArgb(118, 133, 148);
+            Color activityColor = Color.FromArgb(80, 100, 120);
             if (agentStatus == "active" || agentStatus == "paused")
             {
                 switch (activity)
@@ -3854,9 +4524,9 @@ private async Task LoadStateAsync()
                         activityColor = online ? Color.FromArgb(107, 119, 126) : Color.FromArgb(154, 164, 174);
                         break;
                 }
-                if ((activity == "thinking" || activity == "generating") && !String.IsNullOrWhiteSpace(detail)) activityText += " · " + detail.Trim();
             }
-            activityLabel.Text = activityText;
+            activityLabel.Text = activityText.TrimEnd('…');
+            if ((activity == "thinking" || activity == "generating") && !String.IsNullOrWhiteSpace(detail)) activityText += " · " + detail.Trim();
             activityLabel.Visible = activityText.Length > 0;
             activityLabel.AccessibleName = "当前状态：" + (activityText.Length == 0 ? "未上报" : activityText);
             if (!HighContrast) activityLabel.ForeColor = activityColor;
@@ -3928,18 +4598,17 @@ private async Task LoadStateAsync()
         {
             base.OnLayout(e);
             if (actions == null || memberName == null || badge == null || modelName == null || activityLabel == null) return;
-            int pad = Dpi(12);
+            int pad = Dpi(10), left = pad + Dpi(30);
             Size actionSize = actions.GetPreferredSize(Size.Empty);
             int actionWidth = Math.Min(actionSize.Width, Math.Max(0, Width - Dpi(88)));
-            actions.SetBounds(Width - pad - actionWidth, Dpi(28), actionWidth, actionSize.Height);
-            int activityWidth = 0;
-            if (activityLabel.Visible && !String.IsNullOrEmpty(activityLabel.Text))
-                activityWidth = Math.Min(Math.Max(Dpi(40), Width / 2), TextRenderer.MeasureText(activityLabel.Text, activityLabel.Font, Size.Empty, TextFormatFlags.NoPadding).Width + Dpi(4));
-            activityLabel.SetBounds(Width - pad - activityWidth, Dpi(7), activityWidth, Dpi(18));
-            memberAvatar.SetBounds(pad, Dpi(6), Dpi(24), Dpi(24));
-            memberName.SetBounds(pad + Dpi(30), Dpi(6), Math.Max(Dpi(40), Width - pad * 2 - Dpi(30) - (activityWidth > 0 ? activityWidth + Dpi(8) : 0)), Dpi(22));
-            badge.SetBounds(pad, Dpi(31), badge.Width, badge.Height);
-            modelName.SetBounds(pad, Dpi(60), Math.Max(Dpi(40), Width - pad * 2), Dpi(18));
+            actions.SetBounds(Width - pad - actionWidth, Dpi(50), actionWidth, actionSize.Height);
+            badge.SetBounds(pad, Dpi(64) - badge.Height / 2, badge.Width, badge.Height);
+            memberAvatar.SetBounds(pad, Dpi(9), Dpi(24), Dpi(24));
+            memberName.SetBounds(left, Dpi(4), Math.Max(1, Width - left - pad), Dpi(22));
+            modelName.SetBounds(left, Dpi(25), Math.Max(1, Width - left - pad), Dpi(20));
+            int stateLeft = badge.Right + Dpi(6);
+            activityLabel.TextAlign = ContentAlignment.MiddleLeft;
+            activityLabel.SetBounds(stateLeft, Dpi(53), Math.Max(0, actions.Left - stateLeft), Dpi(22));
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -4275,7 +4944,7 @@ private async Task LoadStateAsync()
             if (Width < 3 || Height < 3) return;
             e.Graphics.Clear(Parent == null ? Color.White : Parent.BackColor);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            Color fill = primary ? Color.FromArgb(13, 148, 136) : Color.White;
+            Color fill = primary ? Color.FromArgb(6, 120, 111) : Color.White;
             Color border = primary ? fill : Color.FromArgb(214, 226, 235);
             Color text = primary ? Color.White : Color.FromArgb(38, 61, 79);
             if (quiet) { fill = Color.FromArgb(246, 249, 251); border = fill; text = Color.FromArgb(66, 85, 103); }
@@ -4292,7 +4961,7 @@ private async Task LoadStateAsync()
             }
             else if (hovered)
             {
-                fill = primary ? Color.FromArgb(20, 164, 150) : destructive ? Color.FromArgb(252, 234, 229) : Color.FromArgb(240, 247, 250);
+                fill = primary ? Color.FromArgb(3, 105, 97) : destructive ? Color.FromArgb(252, 234, 229) : Color.FromArgb(240, 247, 250);
                 border = primary ? fill : destructive ? Color.FromArgb(236, 199, 190) : Color.FromArgb(195, 213, 226);
             }
             if (HighContrast)
@@ -4329,9 +4998,69 @@ private async Task LoadStateAsync()
         }
     }
 
+    private sealed class ShortcutLabel : Label
+    {
+        public bool ShowKeys;
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (!ShowKeys || AutoEllipsis || HighContrast) { base.OnPaint(e); return; }
+            int gap = Math.Max(3, DeviceDpi * 5 / 96);
+            int height = Math.Min(Height, Font.Height + gap);
+            if (height < Font.Height) { base.OnPaint(e); return; }
+            const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter;
+            int action = TextRenderer.MeasureText(e.Graphics, "发送", Font, Size.Empty, flags).Width;
+            int enter = TextRenderer.MeasureText(e.Graphics, "Enter", Font, Size.Empty, flags).Width + 2 * gap;
+            int next = TextRenderer.MeasureText(e.Graphics, "Ctrl + Enter", Font, Size.Empty, flags).Width + 2 * gap;
+            int single = enter + gap + action, both = single + 4 * gap + next + action;
+            if (Width < single) { base.OnPaint(e); return; }
+            int x = Width - (Width >= both ? both : single);
+            int y = (Height - height) / 2;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var fill = new SolidBrush(Color.FromArgb(246, 249, 251)))
+            using (var edge = new Pen(Color.FromArgb(210, 222, 230)))
+            for (int i = 0; i < (Width >= both ? 2 : 1); i++)
+            {
+                var key = new Rectangle(x, y, i == 0 ? enter : next, height - 1);
+                using (var path = RoundedPath(key, gap)) { e.Graphics.FillPath(fill, path); e.Graphics.DrawPath(edge, path); }
+                TextRenderer.DrawText(e.Graphics, i == 0 ? "Enter" : "Ctrl + Enter", Font, key, ForeColor, flags);
+                x = key.Right + gap;
+                TextRenderer.DrawText(e.Graphics, i == 0 ? "发送" : "换行", Font, new Rectangle(x, y, action, height), ForeColor, flags);
+                x += action + 3 * gap;
+            }
+        }
+    }
+
+    // The native cue banner is unavailable for multiline EDIT controls. Paint in
+    // the empty client area only; keep IME, caret and selection in the native edit.
+    private sealed class HintBox : TextBox
+    {
+        private string hint;
+        public string Hint { set { if (hint != value) { hint = value; Invalidate(); } } }
+        public HintBox(string hint) { this.hint = hint; }
+        protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if (m.Msg != 0x000F || Focused || TextLength != 0 || !IsHandleCreated) return;
+            using (Graphics g = CreateGraphics())
+                TextRenderer.DrawText(g, hint, Font, ClientRectangle, HighContrast ? SystemColors.WindowText : Color.FromArgb(86, 105, 124),
+                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix |
+                    (Multiline ? TextFormatFlags.Top : TextFormatFlags.VerticalCenter));
+        }
+    }
+
     private sealed class InputFrame : Panel
     {
-        public InputFrame() { DoubleBuffered = true; }
+        public InputFrame() { DoubleBuffered = true; ResizeRedraw = true; }
+        protected override void OnEnter(EventArgs e) { base.OnEnter(e); Invalidate(); }
+        protected override void OnLeave(EventArgs e) { base.OnLeave(e); Invalidate(); }
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (Controls.Count > 0 && Controls[0] is TextBox) Controls[0].Focus();
+        }
         protected override void OnPaint(PaintEventArgs e)
         {
             if (Width < 3 || Height < 3) return;
@@ -4339,7 +5068,7 @@ private async Task LoadStateAsync()
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             using (GraphicsPath path = RoundedPath(new Rectangle(0, 0, Width - 1, Height - 1), Math.Max(2, (int)Math.Round(12.0 * DeviceDpi / 96.0))))
             using (var brush = new SolidBrush(HighContrast ? SystemColors.Window : BackColor))
-            using (var pen = new Pen(HighContrast ? SystemColors.WindowText : Color.FromArgb(218, 228, 237)))
+            using (var pen = new Pen(HighContrast ? SystemColors.WindowText : ContainsFocus ? Color.FromArgb(0, 131, 124) : Color.FromArgb(197, 211, 223)))
             {
                 e.Graphics.FillPath(brush, path);
                 e.Graphics.DrawPath(pen, path);
@@ -4350,7 +5079,8 @@ private async Task LoadStateAsync()
     private sealed class HistoryPanel : Panel
     {
         public HistoryPanel() { DoubleBuffered = true; AccessibleRole = AccessibleRole.Pane; }
-        public bool AtBottom { get { return !VerticalScroll.Visible || VerticalScroll.Value >= VerticalScroll.Maximum - VerticalScroll.LargeChange - 45; } }
+        public bool AtBottom { get { return !VerticalScroll.Visible || -AutoScrollPosition.Y + ClientSize.Height >= AutoScrollMinSize.Height - 18; } }
+        public void ScrollBody(MouseEventArgs e) { OnMouseWheel(e); }
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
@@ -4449,7 +5179,9 @@ private async Task LoadStateAsync()
             var menu = new ContextMenuStrip();
             menu.Items.Add("保存原文件", null, delegate { save(); });
             ContextMenuStrip = menu;
-            status = new Label { Dock = DockStyle.Bottom, Height = 24, AutoEllipsis = true, Text = image || video || audio ? "正在加载附件…" : "右键保存附件", ForeColor = Color.FromArgb(90, 95, 100) };
+            bool media = image || video || audio;
+            status = new Label { Dock = media ? DockStyle.Bottom : DockStyle.Fill, Height = 24, AutoEllipsis = true, UseMnemonic = false,
+                TextAlign = ContentAlignment.MiddleLeft, Text = media ? "正在加载附件…" : name + "　·　右键保存附件", ForeColor = Color.FromArgb(72, 90, 109) };
             Controls.Add(status);
             if (image)
             {
@@ -4551,7 +5283,7 @@ private async Task LoadStateAsync()
         public Action MediaSizeChanged;
         public Size PreferredMediaSize(int maxWidth, float scale)
         {
-            if (!image || picture == null || picture.Image == null) return new Size(maxWidth, (int)((image || video ? 220 : audio ? 78 : 50) * scale));
+            if (!image || picture == null || picture.Image == null) return new Size(maxWidth, (int)((image || video ? 220 : audio ? 78 : 32) * scale));
             double ratio = Math.Min(1.0, Math.Min((double)maxWidth / picture.Image.Width, (300.0 * scale) / picture.Image.Height));
             return new Size(Math.Max(1, (int)Math.Round(picture.Image.Width * ratio)), Math.Max(1, (int)Math.Round(picture.Image.Height * ratio)));
         }
@@ -4585,7 +5317,7 @@ private async Task LoadStateAsync()
                     string extension = System.IO.Path.GetExtension(name);
                     if (extension.Length > 10 || extension.Length < 2) extension = "";
                     foreach (char c in extension.Substring(Math.Min(1, extension.Length))) if (!Char.IsLetterOrDigit(c)) { extension = ""; break; }
-                    string path = System.IO.Path.Combine(@"D:\OMP\temp\chat-media-preview", Guid.NewGuid().ToString("N") + extension);
+                    string path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "chat-media-preview", Guid.NewGuid().ToString("N") + extension);
                     await mediaGate.WaitAsync();
                     try
                     {
@@ -4675,6 +5407,7 @@ private async Task LoadStateAsync()
             if (disposing)
             {
                 lifetime.Cancel();
+                if (ContextMenuStrip != null) ContextMenuStrip.Dispose();
                 if (audioTimer != null) { audioTimer.Stop(); audioTimer.Dispose(); audioTimer = null; }
                 opened = false;
                 if (player != null) { player.Close(); player.Source = null; }
@@ -4704,12 +5437,247 @@ private async Task LoadStateAsync()
         return colors[(hash & Int32.MaxValue) % colors.Length];
     }
 
+    // Generate a fixed RTF vocabulary, never accept RTF/HTML or URL targets from a message.
+    // One native selection spans all paragraphs, including code and table cells.
+    private sealed class MessageDocument
+    {
+        private readonly StringBuilder output = new StringBuilder(512);
+        private readonly bool contrast;
+        private readonly int width;
+        private static readonly string[] stages = { "【分工】", "【进度】", "【复核】", "【返工】", "【交付】", "【阻塞】", "【停止】" };
+
+        public MessageDocument(int available, bool highContrast)
+        {
+            contrast = highContrast;
+            width = available;
+            output.Append(@"{\rtf1\ansi\deff0\uc1{\fonttbl{\f0\fnil\fcharset134 Microsoft YaHei UI;}{\f1\fmodern Consolas;}}{\colortbl;");
+            Color[] colors = { Color.FromArgb(31, 47, 64), Color.FromArgb(10, 91, 88), Color.FromArgb(65, 89, 111),
+                Color.FromArgb(231, 239, 246), Color.FromArgb(22, 75, 144), Color.FromArgb(159, 55, 25), Color.FromArgb(0, 106, 74) };
+            foreach (Color value in colors)
+            {
+                Color c = contrast ? SystemColors.WindowText : value;
+                output.Append(@"\red").Append(c.R).Append(@"\green").Append(c.G).Append(@"\blue").Append(c.B).Append(';');
+            }
+            output.Append('}');
+        }
+
+        private void Literal(string text, int start, int end)
+        {
+            for (int i = start; i < end; i++)
+            {
+                char c = text[i];
+                if (c == '\t') output.Append(@"\tab ");
+                else if (c > 126 || c < 32) output.Append(@"\u").Append(unchecked((short)c).ToString(CultureInfo.InvariantCulture)).Append('?');
+                else
+                {
+                    if (c == '{' || c == '}' || c == '\\') output.Append('\\');
+                    output.Append(c);
+                }
+            }
+        }
+
+        private void Inline(string line, int start)
+        {
+            int plain = start;
+            for (int i = start; i < line.Length; i++)
+            {
+                bool code = line[i] == '`';
+                if (!code && (line[i] != '*' || i + 1 >= line.Length || line[i + 1] != '*')) continue;
+                int content = i + (code ? 1 : 2);
+                int end = code ? line.IndexOf('`', content) : line.IndexOf("**", content, StringComparison.Ordinal);
+                if (end <= content) continue;
+                Literal(line, plain, i);
+                output.Append(code ? (contrast ? @"{\f1 " : @"{\f1\cf5\highlight4 ") : @"{\b ");
+                Literal(line, content, end);
+                output.Append('}');
+                plain = end + (code ? 1 : 2);
+                i = plain - 1;
+            }
+            Literal(line, plain, line.Length);
+        }
+
+        private bool first = true;
+        private void Paragraph(string style)
+        {
+            if (!first) output.Append(@"\par ");
+            output.Append(@"\pard\plain\f0\fs19\cf1\sl-305\slmult0\sa12").Append(style).Append(' ');
+            first = false;
+        }
+
+        private static string[] Cells(string line)
+        {
+            string s = line.Trim();
+            if (s.StartsWith("|", StringComparison.Ordinal)) s = s.Substring(1);
+            if (s.EndsWith("|", StringComparison.Ordinal)) s = s.Substring(0, s.Length - 1);
+            string[] cells = s.Split('|');
+            for (int i = 0; i < cells.Length; i++) cells[i] = cells[i].Trim();
+            return cells;
+        }
+
+        private bool Table(string[] lines, ref int index)
+        {
+            if (index + 1 >= lines.Length || lines[index].IndexOf('|') < 0 || lines[index + 1].IndexOf('|') < 0) return false;
+            string[] divider = Cells(lines[index + 1]);
+            if (divider.Length < 2 || divider.Length > 12) return false;
+            foreach (string cell in divider)
+            {
+                string rule = cell.Trim(':');
+                if (rule.Length < 3 || rule.Trim('-').Length != 0) return false;
+            }
+            int headerLength = lines[index].Length;
+            string[] header = Cells(lines[index]);
+            if (header.Length != divider.Length) return false;
+            var rows = new List<string[]> { header };
+            int[] widths = new int[header.Length];
+            index++;
+            while (index + 1 < lines.Length && lines[index + 1].IndexOf('|') >= 0)
+            {
+                var row = Cells(lines[index + 1]);
+                if (row.Length != header.Length) break;
+                rows.Add(row);
+                index++;
+            }
+            foreach (var row in rows)
+                for (int j = 0; j < row.Length; j++)
+                {
+                    int length = 20;
+                    foreach (char c in row[j]) length += c > 127 || c == '\t' ? 18 : 12;
+                    widths[j] = Math.Max(widths[j], length);
+                }
+            int total = 0;
+            var tabs = new StringBuilder();
+            foreach (int col in widths) { total += col; tabs.Append(@"\tx").Append(total * 15); }
+            // Wide rows become stacked key/value pairs rather than clipping or scrolling sideways.
+            // Limit repeated labels when an unusually long header has many data rows.
+            bool stacked = total > width && rows.Count > 1 && (long)headerLength * rows.Count <= 24000;
+            string stops = tabs.ToString();
+            foreach (var row in rows)
+            {
+                if (stacked && row == header) continue;
+                if (!stacked) Paragraph(stops + (row == header ? @"\sb64\cf2\b" : ""));
+                for (int j = 0; j < row.Length; j++)
+                {
+                    if (stacked)
+                    {
+                        Paragraph(j == 0 ? @"\sb80" : "");
+                        output.Append(@"{\cf2\b "); Inline(header[j], 0); output.Append("}\\u-230? ");
+                    }
+                    else if (j > 0) output.Append(@"\tab ");
+                    Inline(row[j], 0);
+                }
+            }
+            return true;
+        }
+
+        public string Build(string text, bool report)
+        {
+            string[] lines = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+            string fence = null;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string raw = lines[i], line = raw.TrimStart();
+                if (fence != null)
+                {
+                    if (line.TrimEnd() == fence) { fence = null; continue; }
+                    Paragraph(contrast ? @"\li120\sa0\f1" : @"\li120\sa0\f1\cf5\highlight4");
+                    Literal(raw, 0, raw.Length);
+                    continue;
+                }
+                if (line.StartsWith("```", StringComparison.Ordinal) || line.StartsWith("~~~", StringComparison.Ordinal))
+                {
+                    int n = 3;
+                    while (n < line.Length && line[n] == line[0]) n++;
+                    // An inline triple-backtick span is not a block opener. A trailing
+                    // unmatched fence must not turn the entire message into a blank bubble.
+                    if (i + 1 < lines.Length && line.IndexOf(line[0], n) < 0)
+                    {
+                        fence = line.Substring(0, n);
+                        continue;
+                    }
+                    Paragraph(contrast ? @"\f1" : @"\f1\cf5\highlight4");
+                    Literal(raw, 0, raw.Length);
+                    continue;
+                }
+                if (Table(lines, ref i)) continue;
+                int hashes = 0;
+                while (hashes < line.Length && line[hashes] == '#') hashes++;
+                int digits = 0;
+                while (digits < line.Length && Char.IsDigit(line[digits])) digits++;
+                bool numbered = digits > 0 && digits <= 9 && digits + 1 < line.Length && (line[digits] == '.' || line[digits] == ')') && Char.IsWhiteSpace(line[digits + 1]);
+                if (hashes > 0 && hashes <= 6 && hashes < line.Length && Char.IsWhiteSpace(line[hashes]))
+                {
+                    Paragraph(@"\b\sb48\sa24" + (hashes == 1 ? @"\fs27\sl-420" : hashes == 2 ? @"\fs24\sl-390" : @"\fs22\sl-360"));
+                    Inline(line, hashes + 1);
+                }
+                else if (numbered || (line.Length >= 2 && "-*+".IndexOf(line[0]) >= 0 && Char.IsWhiteSpace(line[1])))
+                {
+                    int indent = (numbered ? 340 : 240) + Math.Min(8, raw.Length - line.Length) * 90;
+                    Paragraph(@"\li" + indent + @"\fi-" + (numbered ? 340 : 240) + @"\tx" + indent);
+                    if (numbered) Literal(line, 0, digits + 1); else output.Append(@"{\cf2\bullet}");
+                    output.Append(@"\tab ");
+                    Inline(line, numbered ? digits + 2 : 2);
+                }
+                else if (line.StartsWith(">", StringComparison.Ordinal))
+                {
+                    Paragraph(@"\li270\fi-180\cf3");
+                    output.Append(@"{\b\cf2\u8220?} ");
+                    Inline(line, line.Length > 1 && line[1] == ' ' ? 2 : 1);
+                }
+                else
+                {
+                    // RichEdit can apply a blank paragraph's reduced leading to the following text.
+                    Paragraph(line.Length == 0 ? @"\sa0" : "");
+                    int start = 0;
+                    if (report && i == 0)
+                    {
+                        foreach (string stage in stages)
+                        {
+                            if (!raw.StartsWith(stage, StringComparison.Ordinal)) continue;
+                            output.Append(@"{\b\fs20\cf").Append(stage == "【交付】" ? 7 : stage == "【返工】" || stage == "【阻塞】" ? 6 : 5).Append(' ');
+                            Literal(stage, 0, stage.Length); output.Append("} "); start = stage.Length; break;
+                        }
+                    }
+                    Inline(raw, start);
+                }
+            }
+            return output.Append('}').ToString();
+        }
+    }
+
+    private sealed class MessageBody : RichTextBox
+    {
+        public int ContentHeight;
+        public MessageBody()
+        {
+            DetectUrls = false;
+            ReadOnly = true;
+            BorderStyle = BorderStyle.None;
+            ScrollBars = RichTextBoxScrollBars.None;
+            ShortcutsEnabled = true;
+            HideSelection = false;
+            ContentsResized += delegate(object s, ContentsResizedEventArgs e) { ContentHeight = e.NewRectangle.Height; };
+        }
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            if (ScrollBars != RichTextBoxScrollBars.None) base.OnMouseWheel(e);
+            else if (Parent != null && Parent.Parent != null)
+            {
+                var history = Parent.Parent.Parent as HistoryPanel;
+                if (history != null) history.ScrollBody(e);
+            }
+        }
+    }
+
     private sealed class MessageRow : Panel
     {
         private readonly Label timestamp, sender;
         private readonly AvatarBadge avatar;
         private readonly BubblePanel bubble;
-        private readonly TextBox body;
+        private readonly MessageBody body;
+        private readonly Button fold;
+        private readonly bool report;
+        private bool expanded, documentReady, documentContrast;
+        private int documentWidth;
         private readonly List<InlineAttachment> attachments = new List<InlineAttachment>();
         private readonly bool own;
         private readonly Font messageFont;
@@ -4724,6 +5692,10 @@ private async Task LoadStateAsync()
         public long Id { get { return messageId; } }
         public string SenderName { get { return senderName; } }
         public string MessageText { get { return messageText; } }
+        public bool Edited { get; private set; }
+        public bool Expanded { get { return expanded; } }
+        public bool SelectingText { get { return body.Focused && body.SelectionLength > 0; } }
+        public void Expand() { if (!expanded && fold.Visible) fold.PerformClick(); }
         public Action<MessageRow> ReplyRequested;
         public Action<MessageRow> DeleteRequested;
         public Action<MessageRow> EditRequested;
@@ -4738,7 +5710,7 @@ private async Task LoadStateAsync()
 
         private int lastAvatarSize;
 
-        public MessageRow(long id, string name, string route, string time, string text, bool admin, bool directed, bool reply, Font uiFont, string agentId, string avatarSvg)
+        public MessageRow(long id, string name, string route, string time, string text, bool admin, bool directed, bool reply, Font uiFont, string agentId, string avatarSvg, bool report)
         {
             DoubleBuffered = true;
             own = admin;
@@ -4751,20 +5723,34 @@ private async Task LoadStateAsync()
             Margin = Padding.Empty;
             Name = "Message_" + id;
             AccessibleName = name + " · " + route + " · " + text;
-            timestamp = new Label { Text = time, ForeColor = Color.FromArgb(148, 153, 159), TextAlign = ContentAlignment.MiddleCenter };
-            sender = new Label { Text = name + " · " + route, ForeColor = route.Contains(" · @ ") ? Color.FromArgb(24, 92, 174) : Color.FromArgb(111, 119, 126), AutoEllipsis = true, TextAlign = own ? ContentAlignment.MiddleRight : ContentAlignment.MiddleLeft };
+            this.report = report;
+            Edited = route.EndsWith(" · 已编辑", StringComparison.Ordinal);
+            timestamp = new Label { Text = route + "   ·   #" + id + "   " + time, UseMnemonic = false, AutoEllipsis = true, ForeColor = route.Contains(" · @ ") ? Color.FromArgb(24, 92, 174) : Color.FromArgb(80, 99, 118), TextAlign = own ? ContentAlignment.MiddleRight : ContentAlignment.MiddleLeft };
+            sender = new Label { Text = name, UseMnemonic = false, Font = new Font(uiFont.FontFamily, 9F, FontStyle.Bold), ForeColor = Color.FromArgb(28, 54, 72), AutoEllipsis = true, TextAlign = own ? ContentAlignment.MiddleRight : ContentAlignment.MiddleLeft };
             string initial = String.IsNullOrWhiteSpace(name) ? "?" : StringInfo.GetNextTextElement(name);
-            avatar = new AvatarBadge { Text = own ? "我" : initial, FillColor = own ? Color.FromArgb(0, 139, 132) : AvatarColor(name), Font = new Font(uiFont.FontFamily, 12F, FontStyle.Bold) };
+            avatar = new AvatarBadge { Text = own ? "我" : initial, FillColor = own ? Color.FromArgb(0, 139, 132) : AvatarColor(name), Font = new Font(uiFont.FontFamily, 10F, FontStyle.Bold) };
             Color bubbleColor = directed && reply ? Color.FromArgb(255, 235, 204) : directed ? (own ? Color.FromArgb(218, 232, 251) : Color.FromArgb(242, 229, 250)) : (own ? Color.FromArgb(213, 241, 233) : Color.White);
             // Retain the normal colors so leaving high contrast restores this existing row.
             bubble = new BubblePanel(bubbleColor);
-            messageFont = new Font(uiFont.FontFamily, 10.5F);
-            body = new TextBox { Name = "MessageText_" + id, AccessibleName = name + " · " + route + " · " + text, Text = text.Replace("\r\n", "\n").Replace("\n", "\r\n"), ReadOnly = true, Multiline = true, BorderStyle = BorderStyle.None, BackColor = bubbleColor, ForeColor = Color.FromArgb(35, 39, 42), Font = messageFont, WordWrap = true, TabStop = true, ScrollBars = ScrollBars.None };
+            messageFont = new Font(uiFont.FontFamily, 9.5F);
+            body = new MessageBody { Name = "MessageText_" + id, AccessibleName = AccessibleName, BackColor = bubbleColor, ForeColor = Color.FromArgb(31, 47, 64), Font = messageFont, TabStop = true };
+            fold = Identify(new ModernButton(false, true, false), "FoldMessage_" + id, "展开全文");
+            fold.Visible = false;
+            fold.Cursor = Cursors.Hand;
+            fold.Click += delegate
+            {
+                expanded = !expanded;
+                lastWidth = -1;
+                var form = FindForm() as ChatForm;
+                if (form != null) form.ToggleMessage(this);
+            };
             bubble.Controls.Add(body);
-            Controls.AddRange(new Control[] { timestamp, sender, avatar, bubble });
+            Controls.AddRange(new Control[] { timestamp, sender, avatar, bubble, fold });
             var actions = new ContextMenuStrip();
             actions.Items.Add("回复此消息", null, delegate { Action<MessageRow> handler = ReplyRequested; if (handler != null) handler(this); });
-            actions.Items.Add("复制消息文本", null, delegate { try { Clipboard.SetText(messageText); } catch { } });
+            var copySelection = actions.Items.Add("复制选中内容", null, delegate { if (body.SelectionLength > 0) body.Copy(); });
+            actions.Opening += delegate { copySelection.Enabled = body.SelectionLength > 0; };
+            actions.Items.Add("复制消息原文", null, delegate { if (messageText.Length != 0) try { Clipboard.SetText(messageText); } catch (ExternalException) { System.Media.SystemSounds.Beep.Play(); } });
             actions.Items.Add("编辑消息…", null, delegate { Action<MessageRow> handler = EditRequested; if (handler != null) handler(this); });
             actions.Items.Add("置顶消息", null, delegate { Action<MessageRow> handler = PinRequested; if (handler != null) handler(this); });
             actions.Items.Add(new ToolStripSeparator());
@@ -4774,64 +5760,91 @@ private async Task LoadStateAsync()
             bubble.ContextMenuStrip = actions;
             sender.ContextMenuStrip = actions;
             avatar.ContextMenuStrip = actions;
+            timestamp.ContextMenuStrip = actions;
             if (HighContrast) ApplySystemPalette(this);
         }
 
         public void AddAttachment(string name, string contentType, Func<CancellationToken, Task<byte[]>> download, Action save)
         {
             var attachment = new InlineAttachment(name, contentType, download, save);
-            attachment.MediaSizeChanged = delegate { lastWidth = -1; ChatForm form = FindForm() as ChatForm; if (form != null) form.LayoutMessages(false); };
+            attachment.MediaSizeChanged = delegate { lastWidth = -1; ChatForm form = FindForm() as ChatForm; if (form != null) form.QueueMessageLayout(); };
             attachments.Add(attachment);
             Controls.Add(attachment);
+            if (HighContrast) ApplySystemPalette(attachment);
         }
 
         public void SetRowWidth(int width, float scale)
         {
-            if (lastWidth == width) return;
-            lastWidth = width;
+            bool contrast = HighContrast;
+            if (lastWidth == width && documentContrast == contrast) return;
             Width = width;
-            int avatarSize = (int)(26 * scale), edge = (int)(10 * scale), gap = (int)(6 * scale);
+            int avatarSize = (int)(24 * scale), edge = (int)(12 * scale), gap = (int)(6 * scale);
+            if (avatarSize != lastAvatarSize) avatar.SetAvatar(SvgAvatar.Get(avatarSvg, avatarSize));
             lastAvatarSize = avatarSize;
-            avatar.SetAvatar(SvgAvatar.Get(avatarSvg, avatarSize));
-            int padV = (int)(8 * scale), padL = (int)(8 * scale), padR = own && !HighContrast ? 0 : (int)(8 * scale);
-            int maxBody = Math.Max(110, Math.Min((int)(width * 0.94), width - edge - avatarSize - gap - padL - padR - 6));
-            Size measured = TextRenderer.MeasureText(own ? body.Text : body.Text + " ", messageFont, new Size(maxBody, Int32.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPrefix);
-            int bodyWidth = Math.Min(maxBody, Math.Max(24, measured.Width + (own ? 1 : 4)));
+            int padV = (int)(4 * scale), pad = (int)(9 * scale);
+            int maxBody = Math.Max(110, width - 2 * (edge + avatarSize + gap + pad));
             int attachmentWidth = Math.Min(maxBody, (int)(320 * scale));
-            body.Width = bodyWidth;
-            // Re-measure only when the bubble narrowed; for full-width text the first pass is exact.
-            if (bodyWidth < maxBody)
-                measured = TextRenderer.MeasureText(own ? body.Text : body.Text + " ", messageFont, new Size(bodyWidth, Int32.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPrefix);
-            int fullHeight = Math.Max(body.Font.Height + 4, measured.Height + body.Font.Height / 2 + 4);
-            // TextRenderer over-estimates at non-96 DPI; the TextBox's own wrapped line count
-            // is exact, which removes the empty band under short and long messages alike.
-            try
+            bool hasText = messageText.Length != 0;
+            int bodyWidth = maxBody, bodyHeight = 0, foldHeight = 0;
+            if (hasText)
             {
-                if (body.IsHandleCreated && body.TextLength > 0)
+                bool table = messageText.IndexOf('|') >= 0;
+                if (!table && messageText.Length < 140 && messageText.IndexOfAny(new char[] { '\r', '\n', '\t' }) < 0)
                 {
-                    int lines = body.GetLineFromCharIndex(body.TextLength - 1) + 1;
-                    bool plausible = lines > 1 || measured.Height <= body.Font.Height * 2 + 6;
-                    if (plausible) fullHeight = Math.Max(body.Font.Height + 4, lines * body.Font.Height + 4);
+                    Size size = TextRenderer.MeasureText(messageText, messageFont, Size.Empty, TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                    bodyWidth = Math.Min(maxBody, Math.Max((int)(28 * scale), size.Width + (int)(6 * scale)));
+                }
+                body.Width = bodyWidth;
+                if (!documentReady || contrast != documentContrast || (table && documentWidth != bodyWidth))
+                {
+                    int start = body.SelectionStart, count = body.SelectionLength;
+                    body.Rtf = new MessageDocument((int)(bodyWidth / scale), contrast).Build(messageText, report);
+                    body.Select(start, count);
+                    documentReady = true;
+                    documentWidth = bodyWidth;
+                }
+                int natural = Math.Max(messageFont.Height + 2, body.ContentHeight + (int)(3 * scale));
+                bool longText = natural > (int)((report ? 158 : 224) * scale);
+                bodyHeight = Math.Min(natural, (int)(2000 * scale));
+                if (longText && !expanded)
+                {
+                    int preview = (int)((report ? 108 : 168) * scale);
+                    int index = body.GetCharIndexFromPosition(new Point(0, preview));
+                    int lineY = body.GetPositionFromCharIndex(index).Y;
+                    bodyHeight = lineY > preview / 2 && lineY <= preview ? lineY : preview;
+                }
+                var bars = expanded && natural > bodyHeight ? RichTextBoxScrollBars.Vertical : RichTextBoxScrollBars.None;
+                if (body.ScrollBars != bars)
+                {
+                    int start = body.SelectionStart, count = body.SelectionLength;
+                    body.ScrollBars = bars;
+                    body.Select(start, count);
+                }
+                fold.Visible = longText;
+                if (longText)
+                {
+                    foldHeight = (int)(34 * scale);
+                    fold.Text = expanded ? "收起全文" : "展开全文";
+                    fold.AccessibleName = fold.Text;
                 }
             }
-            catch { }
-            int bodyHeight = fullHeight;
-            body.ScrollBars = ScrollBars.None;
-            int attachmentHeight = 0;
-            foreach (InlineAttachment attachment in attachments) attachmentHeight += attachment.PreferredMediaSize(attachmentWidth, scale).Height + gap;
-            bool hasText = body.TextLength > 0;
-            int bubbleWidth = bodyWidth + padL + padR, bubbleHeight = hasText ? bodyHeight + padV * 2 : 0;
-            int top = (int)(23 * scale), nameHeight = (int)(22 * scale);
+            documentContrast = contrast;
+            lastWidth = width;
+            int bubbleWidth = bodyWidth + 2 * pad, bubbleHeight = hasText ? bodyHeight + padV * 2 : 0;
+            int top = 0, nameHeight = (int)(21 * scale);
             int avatarX = own ? width - edge - avatarSize : edge;
             int bubbleX = own ? avatarX - gap - bubbleWidth : avatarX + avatarSize + gap;
             int mediaX = own ? avatarX - gap - attachmentWidth : avatarX + avatarSize + gap;
-            timestamp.SetBounds(0, 0, width, (int)(20 * scale));
+            int nameWidth = Math.Min(width / 3, TextRenderer.MeasureText(sender.Text, sender.Font, Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width + 2);
+            int nameX = own ? avatarX - gap - nameWidth : bubbleX;
+            timestamp.SetBounds(own ? edge : nameX + nameWidth + gap, top, Math.Max(1, width - 2 * edge - avatarSize - 2 * gap - nameWidth), nameHeight);
             avatar.SetBounds(avatarX, top + nameHeight, avatarSize, avatarSize);
-            sender.SetBounds(own ? edge : bubbleX, top, own ? width - 2 * edge : width - edge - avatarSize - gap, nameHeight);
+            sender.SetBounds(nameX, top, nameWidth, nameHeight);
             bubble.Visible = hasText;
             bubble.SetBounds(bubbleX, top + nameHeight, bubbleWidth, bubbleHeight);
-            body.SetBounds(padL, padV, bodyWidth, bodyHeight);
-            int attachmentY = top + nameHeight + bubbleHeight + (hasText && attachments.Count > 0 ? gap : 0);
+            body.SetBounds(pad, padV, bodyWidth, bodyHeight);
+            if (foldHeight > 0) fold.SetBounds(own ? avatarX - gap - (int)(100 * scale) : bubbleX, nameHeight + bubbleHeight + 3, (int)(100 * scale), foldHeight - 4);
+            int attachmentY = nameHeight + bubbleHeight + foldHeight + (hasText && attachments.Count > 0 ? gap : 0);
             foreach (InlineAttachment attachment in attachments)
             {
                 Size size = attachment.PreferredMediaSize(attachmentWidth, scale);
@@ -4839,12 +5852,12 @@ private async Task LoadStateAsync()
                 attachment.SetBounds(own ? avatarX - gap - size.Width : mediaX, attachmentY, size.Width, h);
                 attachmentY += h + gap;
             }
-            Height = top + nameHeight + Math.Max(avatarSize, bubbleHeight + attachmentHeight + (hasText && attachments.Count > 0 ? gap : 0)) + (int)(14 * scale);
+            Height = Math.Max(nameHeight + avatarSize, attachmentY) + (int)(5 * scale);
         }
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) { messageFont.Dispose(); avatar.Font.Dispose(); }
+            if (disposing) { messageFont.Dispose(); avatar.Font.Dispose(); sender.Font.Dispose(); if (ContextMenuStrip != null) ContextMenuStrip.Dispose(); }
             base.Dispose(disposing);
         }
     }
@@ -4859,7 +5872,7 @@ private async Task LoadStateAsync()
             if (Width < 2 || Height < 2) return;
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             var bounds = new Rectangle(0, 0, Width - 1, Height - 1);
-            int radius = 16;
+            int radius = Math.Min(Math.Min(bounds.Width, bounds.Height), (int)Math.Round(18 * DeviceDpi / 96.0));
             using (var path = new GraphicsPath())
             using (var brush = new SolidBrush(HighContrast ? SystemColors.Window : fill))
             {
@@ -4869,7 +5882,7 @@ private async Task LoadStateAsync()
                 path.AddArc(bounds.Left, bounds.Bottom - radius, radius, radius, 90, 90);
                 path.CloseFigure();
                 e.Graphics.FillPath(brush, path);
-                if (HighContrast) using (var pen = new Pen(SystemColors.WindowText)) e.Graphics.DrawPath(pen, path);
+                using (var pen = new Pen(HighContrast ? SystemColors.WindowText : Color.FromArgb(26, 42, 73, 98))) e.Graphics.DrawPath(pen, path);
             }
         }
     }

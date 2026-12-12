@@ -12,17 +12,16 @@
 
 ## worker.mjs 做的事
 
-1. 以本成员身份（`mcp.mjs --call`）只读调用 `chat_agents`、`chat_conversations`、
-   `chat_read`（`limit=200` 分页，上限 2000 条 / 60000 字符）。
-2. 把成员名册、对话列表与可见广播消息拼进哨兵提示词，写 `<prompt>.augmented.txt` 留证；私信不注入扩展历史，避免广播回复泄露。当前触发的定向任务仍由哨兵提示词提供。
-   分页上限按扫描到的所有可见消息计数，而非只按过滤后的广播计数，防止私信较多时无限延长扫描。
-3. 解析 `models.yml` 的 provider：精确名 → 归一化 → 包含匹配 → 唯一可用 provider 兜底（provider 名可能被 relay 重命名，不能只按模型前缀严格匹配），再调用其 `POST {baseUrl}/chat/completions`（模型级
-   `headers.Authorization` 优先），不启动 omp、不执行工具、不继承 MCP。
-4. 全部接口失败时 `exit 1`：宁可让哨兵记录失败，也不让模型凭空编造。
+1. 托管模式以本成员身份通过 HTTP 并行读取名册、对话、任务板，补入最近 20 项任务。未读取到身份文件时保留原 CLI 回退。
+2. 从最新可见页向前读取所属对话广播，按时间顺序加入上下文。每页 200 条，默认扫描上限 2000 条、广播预算 60000 字符。私信占扫描预算，不加入扩展广播历史；定向任务仍由哨兵提供。
+3. 托管模式严格匹配本机配置的 provider/model；仅允许配置了代理发现的提供方查询模型列表。调用 Chat Completions，不执行工具或启动 omp。托管使用标准输入，不保存原始和扩展提示词；文件模式保留 `<prompt>.augmented.txt`。
+4. 无名册且无广播时拒绝生成。自主协作和三分钟汇报由托管服务处理，worker 不重复回答指令。
 
 变更记录：`../CHANGELOG.md`（客户端与哨兵改动汇总）。
 
-## 运行
+## 非托管手动运行
+
+桌面已批准的角色不使用以下手动命令、停进程步骤或看护程序。不要为同一角色重复启动监听。
 
 ```bat
 node project/local-agent-chat/sentinel.mjs --config project/local-agent-chat/agent-chat-sentinel/sentinel.config.json

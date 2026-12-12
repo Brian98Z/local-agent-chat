@@ -63,8 +63,8 @@ export function createManagedSentinels({ db, root, dataDir, getUrl }) {
       entry.hash = createHash('sha256').update(token).digest('hex');
       writeFileSync(identity, token, { flag: 'wx', mode: 0o600 });
       const url = getUrl();
-      const worker = { command: process.execPath, input: 'file', output: 'stdout', timeoutMs: 240000,
-        args: [join(root, 'agent-chat-sentinel', 'worker.mjs'), '--prompt-file', '{promptFile}', '--name', role.name,
+      const worker = { command: process.execPath, input: 'stdin', output: 'stdout', timeoutMs: 240000,
+        args: [join(root, 'agent-chat-sentinel', 'worker.mjs'), '--prompt-file', '-', '--name', role.name,
           '--model', role.model, '--conversation', String(role.conversationId), '--identity', identity, '--url', url, '--cwd', root,
           '--models-yml', process.env.LOCAL_AGENT_CHAT_MODELS_YML || join(homedir(), '.omp', 'agent', 'models.yml')] };
       writeFileSync(config, JSON.stringify({ managed: true, memberId: role.id, startAfter: entry.startAfter,

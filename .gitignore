@@ -4,6 +4,8 @@ data-*/
 *.sqlite
 *.sqlite-*
 *.exe
+/releases/
+/result-locations.tsv
 .env
 .env.*
 *.log

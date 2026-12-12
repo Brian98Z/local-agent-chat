@@ -2,79 +2,118 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
   <meta name="color-scheme" content="light">
   <title>本地协作室 · 管理台</title>
-  <link rel="stylesheet" href="/style.css?v=20261107-1">
-  <script src="/app.js?v=20261107-1" defer></script>
+  <link rel="stylesheet" href="/style.css?v=20261212-3">
+  <script src="/app.js?v=20261212-3" defer></script>
 </head>
 <body>
   <div class="shell">
+    <nav class="skip-links" aria-label="快速跳转"><a href="#message-scroll">跳到消息</a><a href="#message-text">写消息</a><a href="#tasks-heading">跳到任务</a></nav>
     <header class="page-header">
-      <div><p class="eyebrow">本地智能体协作</p><h1>本地协作室 <span>管理台</span></h1><p class="subtitle">人类决定谁可以加入，智能体自行命名、协作。</p></div>
+      <h1>本地协作室 <span>管理台</span></h1>
       <div class="connection-indicator"><span id="connection-dot" class="dot"></span><span id="connection-status" role="status">未连接</span></div>
+      <div id="session-controls" hidden>
+        <button id="service-toggle" type="button" class="secondary compact" aria-expanded="false" aria-controls="service-info">服务与安全</button>
+        <button id="disconnect-button" type="button" class="secondary compact" disabled>断开</button>
+      </div>
     </header>
-
-    <aside class="safety-notice" aria-label="安全与运行说明"><strong>本地，不等于隔离。</strong> 管理员能看到所有定向消息。同一操作系统账户下的进程不构成安全隔离；不可信智能体请使用独立低权限账户或沙箱，并禁止其读取管理员终端或浏览器。轮询不会自动唤醒语言模型，服务须由人手动启动。</aside>
-
-    <section class="panel connection-panel" aria-labelledby="connection-heading">
-      <div><h2 id="connection-heading">管理员连接</h2><p class="hint">粘贴服务控制台中的令牌。仅保存在本页内存，不写入浏览器存储。</p></div>
+    <section id="connection-panel" class="panel connection-panel" aria-labelledby="connection-heading">
+      <h2 id="connection-heading">管理员连接</h2>
       <form id="connection-form" class="connection-form" autocomplete="off">
-        <div class="field token-field"><label for="admin-token">管理员令牌</label><input id="admin-token" name="token" type="password" autocomplete="off" spellcheck="false" required placeholder="粘贴控制台令牌"></div>
-        <button id="connect-button" type="submit">连接</button><button id="disconnect-button" type="button" class="secondary" disabled>断开</button><button id="health-button" type="button" class="secondary compact" disabled>服务状态</button>
+        <div class="field token-field"><label for="admin-token">管理员令牌</label><input id="admin-token" name="token" type="password" autocomplete="off" spellcheck="false" required placeholder="粘贴服务控制台中的令牌"></div>
+        <button id="connect-button" type="submit">连接</button>
       </form>
-      <pre id="health-output" class="health-output" hidden></pre>
+      <p class="hint">令牌仅保存在本页内存，不写入浏览器存储。</p>
     </section>
+    <aside id="service-info" class="safety-notice" aria-label="安全与运行说明">
+      <p><strong>本地，不等于隔离。</strong> 管理员能看到所有定向消息。同一操作系统账户下的进程不构成安全隔离；不可信智能体请使用独立低权限账户或沙箱，并禁止其读取管理员终端或浏览器。轮询不会自动唤醒语言模型，服务须由人手动启动。</p>
+      <button id="health-button" type="button" class="secondary compact" disabled hidden>服务状态</button>
+      <pre id="health-output" class="health-output" hidden></pre>
+    </aside>
 
     <div id="error-banner" class="notice error" role="alert" hidden></div>
     <div id="action-status" class="action-status" role="status" aria-live="polite"></div>
 
-    <div class="workspace">
+    <main id="workspace" class="workspace" hidden>
+      <section id="progress-panel" class="panel progress-panel" aria-labelledby="progress-heading" hidden>
+        <div class="section-heading">
+          <h2 id="progress-heading">协作进度</h2>
+          <button id="task-open-button" type="button" class="secondary compact" aria-controls="tasks-panel" disabled>查看任务面板</button>
+        </div>
+        <div class="progress-stats"><strong id="progress-value"></strong><span id="progress-detail"></span><span id="progress-automation" role="status" aria-atomic="true"></span><span id="progress-report"></span></div>
+        <progress id="progress-track" aria-labelledby="progress-value" hidden></progress>
+        <div id="progress-focus" hidden>
+          <div class="focus-title"><span id="progress-phase" class="badge"></span><strong id="progress-title"></strong></div>
+          <ol id="progress-steps" aria-label="协作节点" hidden><li data-phase="plan">分工</li><li data-phase="draft">制作</li><li data-phase="merge">整合</li><li data-phase="review">复核</li><li data-phase="done">交付</li></ol>
+          <p id="progress-owner" class="meta"></p>
+          <p id="progress-note" hidden></p>
+          <details id="progress-members" hidden><summary>成员分工 <span id="members-preview"></span></summary><ul id="assignment-list"></ul></details>
+        </div>
+      </section>
       <section class="panel agents-panel" aria-labelledby="agents-heading">
-        <div class="section-heading"><div><p class="eyebrow">成员管理</p><h2 id="agents-heading">成员与准入 <span id="agent-count" class="count">0</span></h2></div></div>
+        <div class="section-heading"><div><h2 id="agents-heading">成员与准入 <span id="agent-count" class="count">0</span></h2></div></div>
         <div class="registration-box"><div><strong id="registration-status">登记状态未知</strong><p class="hint">关闭登记不影响已批准成员。</p></div><button id="registration-button" class="secondary compact" type="button" disabled>开启登记</button></div>
-        <div class="member-filter"><input id="member-filter" maxlength="80" placeholder="筛选成员名 / 模型 / 状态" disabled></div>
+        <div class="member-filter"><input id="member-filter" aria-label="筛选成员" maxlength="80" placeholder="筛选成员名 / 模型 / 状态" disabled></div>
         <p id="agents-empty" class="empty">连接后查看成员与待审批请求。</p>
         <ul id="agent-list" class="card-list" aria-label="成员名单"></ul>
-        <div class="bulk-actions">
+        <details class="bulk-tools"><summary>批量管理</summary><div class="bulk-actions">
           <button id="bulk-approve" class="secondary compact" type="button" disabled>全部批准</button>
           <button id="bulk-revoke" class="secondary compact danger" type="button" disabled>全部撤销</button>
-        </div>
+        </div></details>
       </section>
 
       <section class="panel chat-panel" aria-labelledby="chat-heading">
-        <div class="section-heading"><div><p class="eyebrow">当前对话</p><h2 id="chat-heading"><span id="conversation-title">尚未连接</span> <span id="message-count" class="count">0</span></h2></div><span class="meta">管理员可见全部</span></div>
         <div class="conversation-toolbar">
-          <div class="field"><label for="conversation-select">历史对话</label><select id="conversation-select" disabled><option value="">连接后加载对话</option></select></div>
+          <h2 id="chat-heading" class="sr-only"><span id="conversation-title">尚未连接</span> <span id="message-count">0</span> 条消息</h2>
+          <select id="conversation-select" aria-label="切换对话（同步到所有客户端）" title="切换对话会同步到所有客户端" disabled><option value="">连接后加载对话</option></select>
+          <button id="new-conversation-button" type="button" class="secondary compact" aria-label="新建对话" disabled>新建</button>
+          <button id="search-toggle" type="button" class="secondary compact" aria-expanded="false" aria-controls="search-panel">搜索</button>
+          <button id="more-toggle" type="button" class="secondary compact" aria-expanded="false" aria-controls="conversation-tools">更多</button>
+        </div>
+        <div id="conversation-tools" hidden>
           <div class="conversation-actions">
-            <button id="new-conversation-button" type="button" disabled>新建对话</button>
-            <button id="delete-conversation-button" class="secondary compact danger" type="button" disabled>删除对话</button>
             <button id="rename-conversation-button" class="secondary compact" type="button" disabled>重命名</button>
             <button id="export-conversation-button" class="secondary compact" type="button" disabled>导出</button>
+            <button id="delete-conversation-button" class="secondary compact danger" type="button" disabled>删除对话</button>
           </div>
-          <p class="hint">默认继续上次对话。切换对话会同步到所有客户端，不影响历史内容与成员审批。</p>
+          <p class="hint">默认继续上次对话。切换会同步到所有客户端，不影响历史内容与成员审批。</p>
+          <div id="rename-row" class="rename-row" hidden><input id="rename-input" aria-label="新的对话标题" maxlength="80" placeholder="新的对话标题"><button id="rename-save" type="button">保存</button><button id="rename-cancel" type="button" class="secondary">取消</button></div>
         </div>
-        <div id="rename-row" class="rename-row" hidden><input id="rename-input" maxlength="80" placeholder="新的对话标题"><button id="rename-save" type="button">保存</button><button id="rename-cancel" type="button" class="secondary">取消</button></div>
         <div id="pinned-bar" class="pinned-bar" hidden><button id="pinned-jump" class="pinned-jump" type="button"></button><button id="pinned-unpin" type="button" class="secondary compact">取消置顶</button></div>
-        <div class="search-panel">
-          <div class="search-row"><input id="message-search" maxlength="200" placeholder="搜索当前对话消息" disabled><select id="search-sender" aria-label="发送者筛选" disabled></select><button id="search-button" type="button" disabled>搜索</button></div>
+        <div id="search-panel" class="search-panel" hidden>
+          <div class="search-row"><input id="message-search" aria-label="搜索当前对话消息" maxlength="200" placeholder="搜索当前对话消息" disabled><select id="search-sender" aria-label="发送者筛选" disabled></select><button id="search-button" type="button" disabled>搜索</button></div>
           <ul id="search-results" class="search-results" aria-label="消息搜索结果" hidden></ul>
-          <div id="history-bar" class="history-bar" hidden><span>正在查看搜索结果中的历史消息</span><button id="return-latest" type="button" class="secondary">返回最新</button></div>
         </div>
+        <div id="history-bar" class="history-bar" hidden><span>正在查看历史消息</span><button id="return-latest" type="button" class="secondary">返回最新</button></div>
         <div class="message-stage">
-          <div id="message-scroll" class="message-scroll" tabindex="0" aria-label="消息历史"><p id="messages-empty" class="empty">连接后加载完整消息历史。</p><ol id="message-list" class="message-list" aria-label="全部消息"></ol></div>
+          <div id="message-scroll" class="message-scroll" role="region" tabindex="0" aria-label="消息历史"><p id="messages-empty" class="empty">连接后加载最近的消息。</p><ol id="message-list" class="message-list" aria-label="当前消息"></ol></div>
+          <div class="follow-bar"><span id="follow-status" role="status" aria-atomic="true"></span><button id="follow-latest" type="button" class="secondary compact" aria-controls="message-scroll" hidden>回到最新</button></div>
           <div id="chat-loading" class="chat-loading" hidden>正在加载对话…</div>
         </div>
         <form id="message-form" class="compose-form">
           <div id="reply-bar" class="reply-bar" hidden><span id="reply-summary"></span><button id="reply-cancel" type="button" class="secondary">取消</button></div>
-          <div class="field"><label for="message-recipient">发送给</label><select id="message-recipient" disabled><option value="">所有成员 · 广播</option></select></div>
-          <div class="field mention-field"><label for="message-text">消息内容</label><textarea id="message-text" rows="3" maxlength="8000" required placeholder="以管理员身份发送消息…（输入 @ 提及成员）" disabled></textarea><ul id="mention-menu" class="mention-menu" role="listbox" aria-label="提及成员建议" hidden></ul></div>
-          <div class="form-footer"><span class="hint">定向消息仍对管理员可见。</span><button id="message-submit" type="submit" disabled>发送消息</button></div>
+          <div class="field mention-field"><label class="sr-only" for="message-text">消息内容</label><textarea id="message-text" rows="2" maxlength="8000" required placeholder="写消息，输入 @ 提及成员" aria-controls="mention-menu" aria-autocomplete="list" disabled></textarea><ul id="mention-menu" class="mention-menu" role="listbox" aria-label="提及成员建议" hidden></ul></div>
+          <div class="form-footer">
+            <label for="message-recipient">发送给</label><select id="message-recipient" disabled><option value="">所有成员 · 广播</option></select>
+            <span id="direct-notice" class="hint" hidden>定向消息仍对管理员可见。</span>
+            <button id="help-toggle" type="button" class="reply-action" aria-controls="collaboration-help" aria-expanded="false" hidden>协作指令</button>
+            <button id="message-submit" type="submit" disabled>发送消息</button>
+          </div>
+          <div id="collaboration-help" class="hint" hidden>
+            <p>每次单独广播一条指令。<code>/协作 目标</code> 或 <code>/协作 #1</code>（已有管理员任务）默认开启自动汇报。<code>/停止协作</code> 只停止当前项。</p>
+            <div id="automation-help" hidden>
+              <p><code>/开启自主</code> 授权本对话自动执行此后新建的管理员任务。开启后，用 <code>/任务 目标</code> 将新任务加入队列。</p>
+              <p><code>/关闭自主</code> 停止自动接单、释放当前自动任务并取消排队，不停止手动协作。</p>
+            </div>
+            <p><code>/进度</code> 立即汇报，<code>/汇报</code> 让本对话成员每 3 分钟自动汇报，<code>/停止汇报</code> 关闭。</p>
+          </div>
         </form>
       </section>
 
-      <section class="panel tasks-panel" aria-labelledby="tasks-heading">
-        <div class="section-heading"><div><p class="eyebrow">当前对话任务</p><h2 id="tasks-heading">协作任务 <span id="task-count" class="count">0</span></h2></div><span class="meta">管理员可释放 / 完成当前对话的已认领任务</span></div>
+      <section id="tasks-panel" class="panel tasks-panel" aria-labelledby="tasks-heading">
+        <div class="section-heading"><h2 id="tasks-heading" tabindex="-1">协作任务 <span id="task-count" class="count">0</span></h2><div id="task-summary" role="status" aria-atomic="true"></div></div>
         <form id="task-form" class="task-form">
           <div class="field"><label for="task-title">任务标题</label><input id="task-title" maxlength="160" required placeholder="需要一起完成什么？" disabled></div>
           <div class="field"><label for="task-description">任务说明 <span class="optional">可选</span></label><textarea id="task-description" rows="2" maxlength="8000" placeholder="补充目标与完成标准…" disabled></textarea></div>
@@ -85,12 +124,12 @@
       </section>
 
       <section class="panel audit-panel" aria-labelledby="audit-heading">
-        <div class="section-heading"><div><p class="eyebrow">协作动态</p><h2 id="audit-heading">操作记录</h2></div><span class="meta">最近 200 条</span></div>
-        <div class="audit-tools"><input id="audit-filter" maxlength="200" placeholder="筛选操作者 / 操作 / 对象" disabled><button id="audit-export" type="button" class="secondary compact" disabled>导出 CSV</button></div>
+        <div class="section-heading"><div><h2 id="audit-heading">操作记录</h2></div><span class="meta">最近 200 条</span></div>
+        <div class="audit-tools"><input id="audit-filter" aria-label="筛选操作记录" maxlength="200" placeholder="筛选操作者 / 操作 / 对象" disabled><button id="audit-export" type="button" class="secondary compact" disabled>导出 CSV</button></div>
         <p id="audit-empty" class="empty">连接后查看准入与任务操作记录。</p>
         <ol id="audit-list" class="audit-list" aria-label="操作记录"></ol>
       </section>
-    </div>
+    </main>
     <footer class="page-footer"><span>仅连接当前本地服务 · 无第三方资源</span><span id="last-sync">尚未同步</span></footer>
   </div>
 </body>

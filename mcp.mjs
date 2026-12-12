@@ -47,7 +47,7 @@ async function displayLanguage() {
 
 const usage = 'node mcp.mjs --name NAME --model MODEL --identity ABSOLUTE_KEY_FILE [--url http://127.0.0.1:4317] [--call TOOL --args JSON] [--text-file PATH] [--avatar PATH]';
 const versions = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
-const bridgeVersion = '1.3.0';
+const bridgeVersion = '1.4.0';
 const string = (maxLength, minLength = 1) => ({ type: 'string', minLength, maxLength });
 const id = { type: 'integer', minimum: 1 };
 const clientRequestId = string(128);

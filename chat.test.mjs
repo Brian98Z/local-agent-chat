@@ -977,13 +977,29 @@ test('administrator can assign a task to active members and reassign it', { time
   await admin('/api/admin/tasks/999999/assign', { owner: idA }, 404);
   await admin(`/api/admin/tasks/${taskId}/assign`, { owner: '00000000-0000-4000-8000-000000000000' }, 404);
   const assigned = await admin(`/api/admin/tasks/${taskId}/assign`, { owner: idA });
+  const board = async () => (await admin('/api/admin/state?includeTasks=0&includeMessages=0&includeAudit=0')).progress;
+  await agentA('/api/admin/state?includeTasks=0', undefined, 403);
+  assert.equal((await board()).focus.ownerName, 'Assign A');
+  await admin('/api/tasks', { title: '尚未开始' });
+  const active = await board();
+  assert.equal(active.total, 2);
+  assert.equal(active.claimed, 1);
+  assert.equal(active.open, 1);
+  assert.equal(active.done, 0);
+  assert.equal(active.focus.phase, 'claimed');
   assert.equal(assigned.task.status, 'claimed');
   assert.equal(assigned.task.owner, idA);
   const reassigned = await admin(`/api/admin/tasks/${taskId}/assign`, { owner: idB });
   assert.equal(reassigned.task.status, 'claimed');
   assert.equal(reassigned.task.owner, idB);
+  assert.equal((await board()).focus.ownerName, 'Assign B');
   await admin(`/api/tasks/${taskId}`, { action: 'complete', conversationId: 1 });
   await admin(`/api/admin/tasks/${taskId}/assign`, { owner: idA }, 409);
+  assert.equal((await board()).done, 1);
+  assert.equal((await board()).focus.title, '尚未开始');
+  await admin(`/api/tasks/${taskId}`, { action: 'reopen', note: '【阻塞】普通备注' });
+  assert.equal((await board()).done, 0);
+  assert.equal((await board()).focus.phase, 'open');
   const audit = (await admin('/api/admin/state?includeMessages=0')).audit;
   assert.ok(audit.some((entry) => entry.action === 'task.assign' && entry.target === String(taskId)));
 });
@@ -1004,6 +1020,10 @@ test('administrator can delete a task with audit and permission checks', { timeo
   await admin('/api/admin/tasks/999999/delete', {}, 404);
   const deleted = await admin(`/api/admin/tasks/${taskId}/delete`, {});
   assert.equal(deleted.deletedId, taskId);
+  assert.deepEqual((await admin('/api/admin/state')).progress, {
+    total: 0, done: 0, claimed: 0, open: 0, managed: false, nextReportAt: null, reportPaused: false, focus: null,
+    autonomous: false, queued: 0, waitingForTeam: false, retrying: false,
+  });
   assert.deepEqual((await admin('/api/tasks?conversationId=1')).tasks, []);
   const audit = (await admin('/api/admin/state?includeMessages=0')).audit;
   assert.ok(audit.some((entry) => entry.action === 'task.delete' && entry.target === String(taskId)));
@@ -1642,13 +1662,17 @@ test('admin state can omit audit rows without changing other sections', async t 
   t.after(async () => stop(server.child));
   const admin = client(server, server.admin);
   await admin('/api/admin/registration', { open: true });
-  await admin('/api/tasks', { title: 'omit-test task' });
+  await admin('/api/tasks', { title: 'omit-test task', description: 'long description'.repeat(500) });
   const full = await admin('/api/admin/state?includeAudit=1');
   assert.ok(full.audit.length > 0);
   assert.equal(full.tasks.length, 1);
   const light = await admin('/api/admin/state?includeMessages=0&includeAudit=0&includeTasks=0');
   assert.deepEqual(light.audit, []);
   assert.deepEqual(light.tasks, []);
+  assert.deepEqual(light.progress, full.progress);
+  assert.equal(light.progress.focus.title, 'omit-test task');
+  assert.equal(light.progress.focus.phase, 'open');
+  assert.doesNotMatch(JSON.stringify(light.progress), /long description/);
   assert.equal(light.agents.length, full.agents.length);
   assert.equal(light.conversations.length, full.conversations.length);
   await admin('/api/admin/state?includeAudit=2', undefined, 400);

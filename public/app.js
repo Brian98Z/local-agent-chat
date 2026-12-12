@@ -1,7 +1,12 @@
 'use strict';
 
 const $ = (id) => document.getElementById(id);
-const statusLabels = { pending: '待审批', active: '已批准', paused: '已禁言', revoked: '已撤销', open: '待认领', claimed: '进行中', done: '已完成' };
+const statusLabels = { pending: '待审批', active: '已批准', paused: '已禁言', revoked: '已撤销', open: '待认领', claimed: '已认领', done: '已完成' };
+const activePhases = new Set(['plan', 'draft', 'merge', 'review']);
+function managedTaskId() {
+  const progress = state?.progress;
+  return progress?.managed && activePhases.has(progress.focus?.phase) ? progress.focus.id : null;
+}
 const actionLabels = { claim: '认领', release: '释放', complete: '完成', reopen: '重新打开' };
 const auditActionLabels = {
   'conversation.create': '新建对话', 'conversation.activate': '切换对话', 'conversation.delete': '删除对话', 'conversation.rename': '重命名对话',
@@ -62,7 +67,7 @@ let messageRevision = -1;
 const baseTitle = document.title;
 let attentionCount = 0;
 let hiddenLatest = 0;
-let suppressAttention = false;
+let readingAnchor = null;
 let auditVisible = false;
 let tasksVisible = false;
 
@@ -105,6 +110,174 @@ function setText(element, text) {
   const value = String(text ?? '');
   if (element.textContent !== value) element.textContent = value;
 }
+// Markdown subset: only the fixed tags below are created. HTML, images, URLs
+// and unsupported syntax stay text; code is never passed through the formatter.
+function appendInline(parent, text) {
+  const tokens = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|__([^_\n]+)__|~~([^~\n]+)~~|\*([^*\n]+)\*|==([^=\n]+)==/g;
+  let start = 0;
+  for (const match of text.matchAll(tokens)) {
+    if (match.index > start) parent.append(text.slice(start, match.index));
+    const [, code, bold, underlineBold, del, em, mark] = match;
+    const tag = code ? 'code' : del ? 'del' : em ? 'em' : mark ? 'mark' : 'strong';
+    parent.append(node(tag, '', code ?? bold ?? underlineBold ?? del ?? em ?? mark));
+    start = match.index + match[0].length;
+  }
+  if (start < text.length) parent.append(text.slice(start));
+}
+function tableCells(line) {
+  return line.trim().replace(/^\||(?<!\\)\|$/g, '').split(/(?<!\\)\|/).map((cell) => cell.trim().replaceAll('\\|', '|'));
+}
+function appendTable(parent, lines, index) {
+  const rules = tableCells(lines[index + 1]);
+  if (!rules.every((rule) => /^:?-{3,}:?$/.test(rule))) return index;
+  const headers = tableCells(lines[index]);
+  if (headers.length !== rules.length) return index;
+  const wrap = node('div', 'table-scroll');
+  wrap.tabIndex = 0;
+  wrap.setAttribute('role', 'region');
+  wrap.setAttribute('aria-label', '消息表格');
+  const table = node('table');
+  const head = table.createTHead();
+  const body = table.createTBody();
+  function addRow(section, cells, tag) {
+    const row = section.insertRow();
+    cells.forEach((value, column) => {
+      const cell = node(tag);
+      if (tag === 'th') cell.scope = 'col';
+      const rule = rules[column];
+      if (rule?.endsWith(':')) cell.className = rule.startsWith(':') ? 'align-center' : 'align-end';
+      appendInline(cell, value);
+      row.append(cell);
+    });
+  }
+  addRow(head, headers, 'th');
+  index += 2;
+  while (lines[index]?.includes('|')) {
+    const cells = tableCells(lines[index]);
+    if (cells.length !== headers.length) break;
+    addRow(body, cells, 'td');
+    index++;
+  }
+  wrap.append(table);
+  parent.append(wrap);
+  return index;
+}
+function renderMarkdown(parent, text) {
+  const lines = text.split(/\r\n?|\n/);
+  const fragment = document.createDocumentFragment();
+  let group = null;
+  function grouped(tag) {
+    if (group?.localName !== tag) {
+      group = node(tag);
+      fragment.append(group);
+    }
+    return group;
+  }
+  for (let i = 0; i < lines.length;) {
+    const line = lines[i++];
+    if (!line.trim()) { group = null; continue; }
+    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      const start = i;
+      while (i < lines.length) {
+        const end = lines[i].trim();
+        if (end.startsWith(fence[1]) && /^(`+|~+)$/.test(end)) break;
+        i++;
+      }
+      const pre = node('pre');
+      pre.tabIndex = 0;
+      pre.setAttribute('aria-label', `代码块 ${fence[2].trim()}`);
+      pre.append(node('code', '', lines.slice(start, i).join('\n')));
+      fragment.append(pre);
+      i++;
+      group = null;
+      continue;
+    }
+    if (line.includes('|') && lines[i]?.includes('|') && lines[i].includes('---')) {
+      const next = appendTable(fragment, lines, i - 1);
+      if (next > i) { i = next; group = null; continue; }
+    }
+    const heading = /^ {0,3}(#{1,6})\s+(.+)$/.exec(line);
+    if (heading) {
+      // Nest message headings under the conversation heading.
+      const title = node(`h${Math.min(6, 2 + heading[1].length)}`);
+      appendInline(title, heading[2]);
+      fragment.append(title);
+      group = null;
+      continue;
+    }
+    if (/^ {0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      fragment.append(node('hr'));
+      group = null;
+      continue;
+    }
+    const item = /^\s*(?:[-+*]|(\d{1,9})[.)])\s+(.+)$/.exec(line);
+    if (item) {
+      const list = grouped(item[1] ? 'ol' : 'ul');
+      if (item[1] && !list.firstChild) list.start = Number(item[1]);
+      const entry = node('li');
+      const check = /^\[([ xX])\]\s+/.exec(item[2]);
+      if (check) {
+        const box = node('input');
+        box.type = 'checkbox';
+        box.disabled = true;
+        box.checked = check[1] !== ' ';
+        box.setAttribute('aria-label', box.checked ? '已完成' : '未完成');
+        entry.className = 'check-item';
+        entry.append(box);
+      }
+      appendInline(entry, item[2].slice(check?.[0].length ?? 0));
+      list.append(entry);
+      continue;
+    }
+    const quote = /^ {0,3}> ?/.exec(line);
+    const block = grouped(quote ? 'blockquote' : 'p');
+    if (block.firstChild) block.append('\n');
+    const value = line.slice(quote?.[0].length ?? 0);
+    const lead = /^(?:重点|结论|风险|阻塞|交付|下一步|注意|待办|结果)[：:]/.exec(value);
+    if (lead) block.append(node('strong', 'lead', lead[0]));
+    appendInline(block, value.slice(lead?.[0].length ?? 0));
+  }
+  parent.replaceChildren(fragment);
+}
+function richText(container, text, id, expanded = false) {
+  container.replaceChildren();
+  if (!text) return;
+  const content = node('div', 'markdown');
+  content.id = id;
+  container.append(content);
+  if (text.length <= 1200 && text.split('\n', 26).length <= 25) {
+    renderMarkdown(content, text);
+    return;
+  }
+  // Only parse the preview on initial load, not the entire message behind a CSS clip.
+  const excerpt = text.slice(0, 320).split('\n', 6).join('\n').replace(/[\uD800-\uDBFF]$/, '');
+  const toggle = node('button', 'expand-text');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-controls', id);
+  function show(full) {
+    renderMarkdown(content, full ? text : excerpt);
+    toggle.setAttribute('aria-expanded', String(full));
+    setText(toggle, full ? '收起全文' : `展开全文（${text.length} 字符）`);
+  }
+  toggle.addEventListener('click', () => {
+    const opening = toggle.getAttribute('aria-expanded') !== 'true';
+    const scroll = $('message-scroll');
+    const inChat = scroll.contains(container);
+    const top = container.getBoundingClientRect().top;
+    const boundary = inChat ? scroll.getBoundingClientRect().top : 0;
+    show(opening);
+    if (inChat) scroll.scrollTop += container.getBoundingClientRect().top - Math.max(boundary, top);
+    else if (top < 0) container.scrollIntoView({ block: 'start' });
+    if (opening && toggle.matches(':focus-visible')) {
+      content.tabIndex = -1;
+      content.focus({ preventScroll: true });
+    }
+  });
+  container.append(toggle);
+  show(expanded);
+}
+
 function displayName(id) {
   if (id === 'admin') return '管理员';
   return state?.agents.find((agent) => agent.id === id)?.name ?? id ?? '未认领';
@@ -121,8 +294,26 @@ function connectionStatus(text, mode) {
   setText($('connection-status'), text);
   $('connection-dot').className = `dot ${mode}`;
 }
+function disclose(id, open) {
+  const button = $(id);
+  button.setAttribute('aria-expanded', String(open));
+  $(button.getAttribute('aria-controls')).hidden = !open;
+}
+for (const id of ['service-toggle', 'help-toggle', 'more-toggle', 'search-toggle']) {
+  $(id).addEventListener('click', () => {
+    const opening = $(id).getAttribute('aria-expanded') !== 'true';
+    disclose(id, opening);
+    if (id === 'search-toggle' && opening) $('message-search').focus();
+    if (id === 'help-toggle' && opening) $('collaboration-help').scrollIntoView({ block: 'nearest' });
+  });
+}
 function updateControls() {
   const enabled = ready && !busy;
+  $('session-controls').hidden = !token;
+  $('health-button').hidden = !token;
+  $('connection-panel').hidden = Boolean(token);
+  $('workspace').hidden = !state;
+  $('task-open-button').disabled = !enabled;
   $('admin-token').disabled = Boolean(token);
   $('connect-button').disabled = Boolean(token);
   $('disconnect-button').disabled = !token;
@@ -130,12 +321,14 @@ function updateControls() {
     $(id).disabled = !enabled;
   }
   if ($('message-recipient').selectedOptions[0]?.disabled) $('message-submit').disabled = true;
+  updateCollaborationHelp();
   $('bulk-approve').disabled = !enabled || !state?.agents.some((agent) => agent.status === 'pending');
   $('bulk-revoke').disabled = !enabled || !state?.agents.some((agent) => agent.status !== 'revoked');
   $('delete-conversation-button').disabled = !enabled || !state || state.conversations.length <= 1;
-  for (const button of document.querySelectorAll('[data-operation]')) button.disabled = !enabled;
-  for (const select of document.querySelectorAll('.task-assignee')) select.disabled = !enabled;
-  for (const note of document.querySelectorAll('.task-note')) note.disabled = !enabled;
+  const lockedTask = taskCards.get(managedTaskId())?.root;
+  for (const control of document.querySelectorAll('[data-operation], .task-assignee, .task-note')) {
+    control.disabled = !enabled || Boolean(lockedTask?.contains(control));
+  }
 }
 async function api(path, body) {
   const response = await fetch(path, {
@@ -178,6 +371,7 @@ function setChatLoading(loading, title) {
 }
 function switchConversation(id) {
   if (activeConversationId === id) return;
+  resetBoard();
   hideRenameRow();
   hideMentionMenu();
   historyMode = false;
@@ -194,6 +388,7 @@ function switchConversation(id) {
     });
   }
   activeConversationId = id;
+  readingAnchor = null;
   updateReplyBar();
   const selectedConversation = state?.conversations.find((conversation) => conversation.id === id);
   if (selectedConversation) conversationSeen.set(id, Number(selectedConversation.latestMessageId ?? 0));
@@ -204,7 +399,9 @@ function switchConversation(id) {
     map.clear();
     $(list).replaceChildren();
   }
-  delete $('task-list').dataset.signature;
+  setText($('task-summary'), '');
+  jumpRequest++;
+  updateFollow();
   $('message-scroll').scrollTop = 0;
   for (const count of ['message-count', 'task-count']) setText($(count), '0');
   for (const empty of ['messages-empty', 'tasks-empty']) {
@@ -236,6 +433,7 @@ function acceptConversation(result) {
     state.conversations.unshift(result.conversation);
   }
   state.activeConversationId = result.activeConversationId;
+  state.tasks = [];
   switchConversation(result.activeConversationId);
   renderConversations();
 }
@@ -244,12 +442,22 @@ const replyTargets = new Map();
 function setReplyTarget(message) {
   if (!ready || activeConversationId === null) return;
   replyTargets.set(activeConversationId, { id: message.id, name: displayName(message.from), text: String(message.text ?? '').replace(/\s+/g, ' ').slice(0, 60) });
+  if (message.to) renderRecipients(message.from === 'admin' ? message.to : message.from);
+  updateControls();
   updateReplyBar();
   $('message-text').focus();
+}
+function updateCollaborationHelp() {
+  const direct = Boolean($('message-recipient').value);
+  $('direct-notice').hidden = !direct;
+  $('help-toggle').hidden = !token || state?.progress?.managed === false || direct || replyTargets.has(activeConversationId);
+  $('automation-help').hidden = typeof state?.progress?.autonomous !== 'boolean';
+  if ($('help-toggle').hidden) disclose('help-toggle', false);
 }
 function updateReplyBar() {
   const target = activeConversationId === null ? null : replyTargets.get(activeConversationId);
   $('reply-bar').hidden = !target;
+  updateCollaborationHelp();
   if (target) setText($('reply-summary'), `回复 ${target.name} · #${target.id}：${target.text}`);
 }
 function clearReplyTarget() {
@@ -293,11 +501,14 @@ function hideMentionMenu() {
   mention = null;
   const menu = $('mention-menu');
   if (menu) { menu.hidden = true; menu.replaceChildren(); }
+  $('message-text').removeAttribute('aria-activedescendant');
 }
 function renderMentionMenu() {
   const menu = $('mention-menu');
+  $('message-text').setAttribute('aria-activedescendant', `mention-${mention.index}`);
   menu.replaceChildren(...mention.names.map((name, index) => {
     const item = node('li', '', name);
+    item.id = `mention-${index}`;
     item.setAttribute('role', 'option');
     item.setAttribute('aria-selected', String(index === mention.index));
     item.addEventListener('mousedown', (event) => { event.preventDefault(); mention.index = index; insertMention(); });
@@ -452,6 +663,7 @@ function renderAgents() {
     card.timeline.setAttribute('aria-label', `查看 ${agent.name} 的发言`);
     card.timeline.onclick = () => {
       if (!ready) return;
+      disclose('search-toggle', true);
       $('message-search').value = '';
       $('search-sender').value = agent.id;
       $('message-search').scrollIntoView({ block: 'center' });
@@ -496,9 +708,59 @@ function renderRecipients(selected = $('message-recipient').value) {
   }));
   select.value = selected;
 }
-function renderMessages(messages) {
+let pendingMessages = 0;
+function atLatest() {
   const scroll = $('message-scroll');
-  const nearBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 70;
+  return scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 32;
+}
+function updateFollow() {
+  const live = !historyMode && messageCards.size > 0;
+  const following = live && atLatest();
+  if (!live || following) pendingMessages = 0;
+  $('follow-latest').hidden = !live || following;
+  setText($('follow-status'), !live ? '' : following ? '正在跟随最新消息' : pendingMessages ? `有 ${pendingMessages} 条新消息` : '已暂停跟随');
+}
+function followLatest() {
+  const scroll = $('message-scroll');
+  scroll.scrollTop = scroll.scrollHeight;
+  updateFollow();
+}
+$('message-scroll').addEventListener('scroll', updateFollow, { passive: true });
+// Resizing the composer (including the mobile keyboard) must not lose the live tail.
+if (typeof ResizeObserver === 'function') {
+  new ResizeObserver(() => {
+    if (!historyMode && messageCards.size && $('follow-latest').hidden) followLatest();
+  }).observe($('message-scroll'));
+}
+$('follow-latest').addEventListener('click', () => {
+  followLatest();
+  $('message-scroll').focus({ preventScroll: true });
+});
+
+// Edits and deletions invalidate the message page. Anchor the first visible
+// message rather than jumping to the end on the next successful fetch.
+function captureReadingAnchor() {
+  if (atLatest()) return null;
+  const top = $('message-scroll').getBoundingClientRect().top;
+  for (const [id, { root }] of messageCards) {
+    const rect = root.getBoundingClientRect();
+    if (rect.bottom > top) return { id, offset: rect.top - top, expanded: !!root.querySelector('[aria-expanded="true"]') };
+  }
+  return null;
+}
+function restoreReadingAnchor() {
+  const scroll = $('message-scroll');
+  const card = messageCards.get(readingAnchor.id);
+  if (card) scroll.scrollTop += card.root.getBoundingClientRect().top - scroll.getBoundingClientRect().top - readingAnchor.offset;
+  else {
+    const next = [...messageCards.values()].find(({ message }) => message.id > readingAnchor.id);
+    scroll.scrollTop = next ? next.root.offsetTop - scroll.offsetTop : scroll.scrollHeight;
+  }
+  readingAnchor = null;
+  updateFollow();
+}
+function renderMessages(messages, targetId) {
+  const nearBottom = !historyMode && (!messageCards.size || atLatest());
   const before = messageCards.size;
   const agentById = new Map((state?.agents ?? []).map((agent) => [agent.id, agent]));
   const nameOf = (id) => id === 'admin' ? '管理员' : agentById.get(id)?.name ?? id ?? '未认领';
@@ -513,7 +775,9 @@ function renderMessages(messages) {
     avatar.alt = '';
     const sender = node('strong');
     const recipient = node('span', 'message-recipient');
-    const replyRef = node('span', 'reply-ref');
+    const replyRef = node('button', 'reply-action reply-ref');
+    replyRef.type = 'button';
+    replyRef.addEventListener('click', () => jumpToMessage(message.replyTo));
     const replyAction = node('button', 'reply-action', '回复');
     replyAction.type = 'button';
     replyAction.addEventListener('click', () => setReplyTarget(message));
@@ -531,8 +795,20 @@ function renderMessages(messages) {
     });
     const editedMark = node('span', 'edited-mark', '已编辑');
     const time = node('time', 'meta', dateText(message.createdAt));
-    heading.append(avatar, sender, recipient, replyRef, editAction, pinAction, deleteAction, editedMark, time);
-    root.append(heading, node('p', 'message-body', message.text));
+    heading.append(avatar, sender, recipient, replyRef, editedMark, time);
+    const actions = node('div', 'message-actions');
+    actions.append(replyAction, editAction, pinAction, deleteAction);
+    heading.append(actions);
+    const body = node('div', 'message-body');
+    const text = message.text ?? '';
+    const report = message.kind === 'collaboration' && /^【(分工|进度|复核|返工|交付|阻塞|停止)】/.exec(text);
+    if (report) {
+      root.dataset.report = report[1];
+      heading.insertBefore(node('strong', 'report-label', report[1]), time);
+    }
+    richText(body, report ? text.slice(report[0].length).trimStart() : text, `message-body-${message.id}`,
+      message.id === targetId || (readingAnchor?.id === message.id && readingAnchor.expanded));
+    root.append(heading, body);
     for (const attachment of message.attachments ?? []) {
       const download = node('button', '', `下载 ${attachment.name} (${attachment.size} B)`);
       download.type = 'button';
@@ -577,9 +853,11 @@ function renderMessages(messages) {
   $('messages-empty').hidden = messageCards.size > 0;
   setText($('messages-empty'), '还没有消息。发送一条广播，开始协作。');
   setText($('message-count'), messageCards.size);
-  if (nearBottom) scroll.scrollTop = scroll.scrollHeight;
   const added = messageCards.size - before;
-  if (added > 0 && document.hidden && ready && !historyMode && !suppressAttention) {
+  if (readingAnchor) restoreReadingAnchor();
+  else if (nearBottom) followLatest();
+  else { pendingMessages += added; updateFollow(); }
+  if (added > 0 && document.hidden && ready && !historyMode) {
     attentionCount += added;
     hiddenLatest = Math.max(hiddenLatest, ...messages.map((message) => message.id));
     updateAttentionTitle();
@@ -672,6 +950,7 @@ function beginEditMessage(message, root) {
   const body = root.querySelector(".message-body");
   if (!body || root.querySelector(".message-edit")) return;
   const editor = node("textarea", "message-edit");
+  editor.setAttribute('aria-label', `编辑消息 #${message.id}`);
   editor.value = message.text ?? "";
   editor.maxLength = 8000;
   editor.rows = 3;
@@ -685,7 +964,11 @@ function beginEditMessage(message, root) {
   });
   const cancel = node("button", "secondary compact", "取消");
   cancel.type = "button";
-  cancel.addEventListener("click", () => { editor.replaceWith(body); actions.remove(); });
+  cancel.addEventListener('click', () => {
+    editor.replaceWith(body);
+    actions.remove();
+    messageCards.get(message.id)?.editAction.focus();
+  });
   actions.append(save, cancel);
   body.replaceWith(editor);
   editor.after(actions);
@@ -729,44 +1012,142 @@ async function searchMessages() {
     if (error.name !== 'AbortError') showError(error.message);
   }
 }
-async function jumpToMessage(messageId) {
-  if (!ready || activeConversationId === null) return;
+let jumpRequest = 0;
+async function jumpToMessage(messageId, refresh = false) {
+  if ((!ready && !refresh) || activeConversationId === null) return;
   const conversationId = activeConversationId;
+  const request = ++jumpRequest;
   try {
     const page = await api(`/api/messages?conversationId=${conversationId}&before=${messageId + 1}&limit=20`);
-    if (activeConversationId !== conversationId || page.conversationId !== conversationId) return;
+    if (request !== jumpRequest || activeConversationId !== conversationId || page.conversationId !== conversationId) return;
+    if (!page.messages.some((message) => message.id === messageId)) {
+      if (!refresh) { showError('找不到这条消息，可能已被删除。'); return; }
+      setText($('action-status'), '原消息已删除，正在查看此前的历史消息。');
+      messageId = page.messages.at(-1)?.id;
+    }
+    const top = $('message-scroll').scrollTop;
     messageCards.clear();
     $('message-list').replaceChildren();
-    suppressAttention = true;
-    renderMessages(page.messages);
-    suppressAttention = false;
     historyMode = true;
+    readingAnchor = null;
     $('history-bar').hidden = false;
-    $('message-scroll').scrollTop = $('message-scroll').scrollHeight;
+    renderMessages(page.messages, messageId);
+    const target = messageCards.get(messageId)?.root;
+    if (!target) { setText($('messages-empty'), '没有更早的消息。'); return; }
+    target.classList.add('located');
+    if (refresh) { $('message-scroll').scrollTop = top; return; }
+    target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: 'start' });
     setText($('action-status'), `已定位到消息 #${messageId}。`);
   } catch (error) {
     if (error.name !== 'AbortError') showError(error.message);
   }
 }
 function returnToLatest() {
+  jumpRequest++;
   historyMode = false;
+  readingAnchor = null;
   $('history-bar').hidden = true;
   clearSearchResults();
   messageCards.clear();
   $('message-list').replaceChildren();
   cursor = 0;
-  setText($('action-status'), '正在返回最新消息…');
-  suppressAttention = true;
-  Promise.resolve(sync()).finally(() => { suppressAttention = false; });
+  $('message-scroll').focus({ preventScroll: true });
+  setChatLoading(true);
+  if (!busy) void sync();
 }
 
+const phaseLabels = { plan: '分工', draft: '制作', merge: '整合', review: '复核', done: '已完成', blocked: '阻塞', stopped: '已停止' };
+let boardSignature = '';
+let focusTaskId = null;
+function resetBoard() {
+  boardSignature = '';
+  focusTaskId = null;
+  $('progress-panel').hidden = true;
+  $('progress-members').open = false;
+  $('assignment-list').replaceChildren();
+  for (const id of ['progress-value', 'progress-detail', 'progress-automation', 'progress-report', 'progress-phase', 'progress-title', 'progress-owner', 'progress-note', 'members-preview']) setText($(id), '');
+  $('progress-track').value = 0;
+  $('progress-track').max = 1;
+  disclose('search-toggle', false);
+  disclose('more-toggle', false);
+  disclose('help-toggle', false);
+  $('rename-input').value = '';
+  $('message-search').value = '';
+  $('search-sender').value = '';
+}
+function renderProgress() {
+  // The summary is authoritative even when the offscreen task list was omitted.
+  const progress = state.progress;
+  const signature = JSON.stringify(progress);
+  if (signature === boardSignature) return;
+  boardSignature = signature;
+  $('progress-panel').hidden = !progress;
+  if (!progress) return;
+  const { total, done, claimed, open, focus, managed, nextReportAt, reportPaused } = progress;
+  setText($('progress-value'), total ? `已完成 ${done}/${total}` : '暂无任务');
+  setText($('progress-detail'), total ? `已认领 ${claimed} · 待认领 ${open}` : '');
+  const automation = [];
+  if (managed && progress.autonomous) {
+    automation.push('自主');
+    if (progress.queued != null) automation.push(`排队 ${progress.queued}`);
+    if (progress.waitingForTeam) automation.push('等待成员');
+  }
+  if (managed && progress.retrying) automation.push('重试中');
+  setText($('progress-automation'), automation.join(' · '));
+  const reportTime = managed && nextReportAt && new Date(nextReportAt).toLocaleTimeString('zh-CN', { hour12: false });
+  setText($('progress-report'), !managed ? '未启用托管' : reportPaused ? '汇报已暂停' : reportTime ? `下次汇报 ${reportTime}` : '未开启汇报');
+  const track = $('progress-track');
+  track.hidden = !total;
+  track.max = total || 1;
+  track.value = done;
+  if (focusTaskId !== focus?.id) $('progress-members').open = false;
+  focusTaskId = focus?.id;
+  $('progress-focus').hidden = !focus;
+  const { phase, revision, drafts, teamSize, ownerName, detail, members = [] } = focus ?? {};
+  const phaseText = phaseLabels[phase] ?? statusLabels[phase];
+  setText($('progress-phase'), phaseText);
+  $('progress-phase').className = `badge ${phase ?? ''}`;
+  setText($('progress-title'), focus ? `#${focus.id} ${focus.title}` : '');
+  const steps = $('progress-steps');
+  steps.hidden = !managed || !(activePhases.has(phase) || (phase === 'done' && teamSize > 0));
+  let passed = true;
+  for (const step of steps.children) {
+    const current = !steps.hidden && step.dataset.phase === phase;
+    if (current) passed = false;
+    step.classList.toggle('passed', passed && !steps.hidden);
+    if (current) step.setAttribute('aria-current', 'step');
+    else step.removeAttribute('aria-current');
+  }
+  const status = [];
+  if (ownerName) status.push(`负责人 ${ownerName}`);
+  if (teamSize) status.push(`初稿 ${drafts}/${teamSize}`);
+  if (revision) status.push(`第 ${revision} 次返工`);
+  setText($('progress-owner'), status.join(' · '));
+  $('progress-note').hidden = !detail;
+  $('progress-note').classList.toggle('blocker', phase === 'blocked' || phase === 'stopped');
+  setText($('progress-note'), detail);
+  $('progress-members').hidden = !members.length;
+  setText($('members-preview'), members.map(member => member.name).join('、'));
+  $('assignment-list').replaceChildren(...members.map(({ name, part, submitted }) => {
+    const item = node('li');
+    item.append(node('strong', '', name), node('span', 'meta', submitted ? '已交初稿' : '未交初稿'), node('p', '', part || '待分工'));
+    return item;
+  }));
+}
+$('task-open-button').addEventListener('click', () => {
+  $('tasks-heading').focus({ preventScroll: true });
+  $('tasks-panel').scrollIntoView({ block: 'start' });
+});
 function renderTasks() {
-  const list = $('task-list');
-  const signature = JSON.stringify({ conversationId: activeConversationId, tasks: state.tasks.map((task) => [task.id, task.title, task.description, task.status, task.owner, task.note, task.updatedAt, task.createdBy]) });
-  if (list.dataset.signature === signature) return;
-  list.dataset.signature = signature;
+  const candidates = state.agents.filter((agent) => agent.status === 'active');
+  const candidateKey = JSON.stringify(candidates.map((agent) => [agent.id, agent.name]));
+  const counts = { open: 0, claimed: 0, done: 0 };
+  const lockedId = managedTaskId();
   pruneCards(taskCards, state.tasks.map((task) => task.id));
   for (const task of state.tasks) {
+    counts[task.status]++;
     let card = taskCards.get(task.id);
     if (!card) {
       const root = node('li', 'task-card');
@@ -775,9 +1156,11 @@ function renderTasks() {
       const title = node('h3');
       const badge = node('span', 'badge');
       heading.append(title, badge);
-      const description = node('p', 'task-description');
+      const description = node('div', 'task-description');
       const metadata = node('p', 'meta');
-      const note = node('p', 'recorded-note');
+      const note = node('div', 'recorded-note');
+      const noteBody = node('div');
+      note.append(node('strong', '', '最新备注'), noteBody);
       const label = node('label', 'hint', '本次操作备注（可选）');
       const input = node('textarea', 'task-note');
       input.id = `task-note-${task.id}`;
@@ -786,20 +1169,38 @@ function renderTasks() {
       input.value = conversationDrafts.get(activeConversationId)?.notes.get(task.id) ?? '';
       label.htmlFor = input.id;
       const actions = node('div', 'card-actions');
-      root.append(heading, description, metadata, note, label, input, actions);
-      card = { root, title, badge, description, metadata, note, input, actions, status: null, owner: null };
+      const owner = node('span', 'task-owner');
+      heading.append(owner);
+      const details = node('details', 'task-details');
+      const summary = node('summary');
+      details.open = Boolean(input.value);
+      details.append(summary, metadata, description, note, label, input);
+      root.append(heading, actions, details);
+      card = { root, title, badge, description, metadata, note, noteBody, input, actions, ownerLabel: owner, details, summary, status: null, owner: null };
       taskCards.set(task.id, card);
       $('task-list').append(root);
     }
-    setText(card.title, task.title);
-    setText(card.badge, statusLabels[task.status] ?? task.status);
+    const locked = task.id === lockedId;
+    if (card.locked !== locked || card.status !== task.status) {
+      card.locked = locked;
+      const label = statusLabels[task.status] ?? task.status;
+      setText(card.badge, locked ? `${label} · 托管中，暂停手动操作` : label);
+    }
+    const previous = card.task;
+    if (previous && previous.updatedAt === task.updatedAt && previous.status === task.status && previous.owner === task.owner &&
+        previous.note === task.note && previous.description === task.description && card.candidateKey === candidateKey) continue;
+    card.task = task;
+    setText(card.title, `#${task.id} · ${task.title}`);
     card.badge.className = `badge ${task.status}`;
-    setText(card.description, task.description);
+    if (previous?.description !== task.description) richText(card.description, task.description, `description-${task.id}`);
     card.description.hidden = !task.description;
-    setText(card.metadata, `#${task.id} · 创建：${displayName(task.createdBy)} · 负责人：${displayName(task.owner)} · 更新：${dateText(task.updatedAt)}`);
-    setText(card.note, task.note ? `最新备注：${task.note}` : '');
+    setText(card.ownerLabel, task.owner ? `负责人：${displayName(task.owner)}` : '');
+    setText(card.summary, task.note ? '详情与备注（有记录）' : '详情与备注');
+    setText(card.metadata, `创建：${displayName(task.createdBy)} · 更新：${dateText(task.updatedAt)}`);
+    if (previous?.note !== task.note) richText(card.noteBody, task.note, `note-${task.id}`);
     card.note.hidden = !task.note;
-    if (card.status !== task.status || card.owner !== (task.owner ?? '')) {
+    if (card.status !== task.status || card.owner !== (task.owner ?? '') || card.candidateKey !== candidateKey) {
+      card.candidateKey = candidateKey;
       card.status = task.status;
       card.owner = task.owner ?? '';
       card.actions.replaceChildren();
@@ -816,7 +1217,7 @@ function renderTasks() {
       }
       if (task.status === 'open' || task.status === 'claimed') {
         const select = node('select', 'task-assignee');
-        const candidates = state.agents.filter((agent) => agent.status === 'active');
+        select.setAttribute('aria-label', `选择负责人：${task.title}`);
         const placeholder = node('option', '', candidates.length ? '选择成员' : '暂无已批准成员');
         placeholder.value = '';
         select.append(placeholder);
@@ -839,10 +1240,12 @@ function renderTasks() {
         mutate(`/api/admin/tasks/${encodeURIComponent(task.id)}/delete`, {}, '任务已删除。');
       }, true);
       remove.setAttribute('aria-label', `删除任务：${task.title}`);
-      card.actions.append(remove);
+      card.details.querySelector('[data-operation="delete"]')?.remove();
+      card.details.append(remove);
     }
   }
   setText($('task-count'), state.tasks.length);
+  setText($('task-summary'), `待认领 ${counts.open} · 已认领 ${counts.claimed} · 已完成 ${counts.done}`);
   $('tasks-empty').hidden = state.tasks.length > 0;
   setText($('tasks-empty'), '还没有共享任务。创建任务后，管理员或已批准的智能体可以认领。');
 }
@@ -882,6 +1285,7 @@ function renderState() {
   renderSearchSenders();
   renderAgents();
   renderRecipients();
+  renderProgress();
   // Offscreen panels are synced when they enter the viewport; skip their render work until then.
   if (tasksVisible) renderTasks();
   if (auditVisible) renderAudit();
@@ -899,6 +1303,8 @@ function handleFailure(error) {
     return;
   }
   ready = false;
+  $('progress-panel').hidden = true;
+  boardSignature = '';
   connectionStatus('连接异常 · 自动重试中', 'error');
   showError(error.message || '无法连接服务，请确认本地服务正在运行。');
   updateControls();
@@ -909,24 +1315,24 @@ async function sync() {
   const work = (async () => {
     try {
       const previousState = state;
-      const next = await api(`/api/admin/state?includeMessages=0&includeAudit=${auditVisible ? 1 : 0}&includeTasks=${tasksVisible ? 1 : 0}`);
+      const requestedTasks = tasksVisible;
+      const next = await api(`/api/admin/state?includeMessages=0&includeAudit=${auditVisible ? 1 : 0}&includeTasks=${requestedTasks ? 1 : 0}`);
       if (current !== generation) return;
       // The audit panel can be far below the fold; keep its last snapshot while polling without it.
       if (!auditVisible && next.audit.length === 0 && state?.audit?.length) next.audit = state.audit;
       // Tasks are per conversation: retain the last snapshot only within the same conversation.
-      if (!tasksVisible && next.tasks.length === 0 && previousState?.tasks?.length && previousState.activeConversationId === next.activeConversationId) next.tasks = previousState.tasks;
+      if (!requestedTasks && next.tasks.length === 0 && previousState?.tasks?.length && activeConversationId === next.activeConversationId && previousState.activeConversationId === next.activeConversationId) next.tasks = previousState.tasks;
       state = next;
       const revision = Number(next.messageRevision ?? 0);
-      const revisionReload = messageRevision >= 0 && revision !== messageRevision;
-      if (revisionReload) {
+      const revisionReload = messageRevision >= 0 && revision !== messageRevision && !document.hidden;
+      if (revisionReload && !historyMode && next.activeConversationId === activeConversationId) {
+        readingAnchor = captureReadingAnchor();
         messageCards.clear();
         $('message-list').replaceChildren();
         cursor = Math.max(0, Number(next.latestMessageId ?? 0) - 200);
-        historyMode = false;
-        $('history-bar').hidden = true;
         clearSearchResults();
       }
-      messageRevision = revision;
+      if (!document.hidden) messageRevision = revision;
       updateConversationUnread(next);
       const hidden = document.hidden;
       if (!hidden) {
@@ -937,35 +1343,34 @@ async function sync() {
       const conversationId = activeConversationId;
       const latest = Number(next.latestMessageId ?? 0);
       if (!hidden && !historyMode && cursor === 0 && latest > 200) cursor = latest - 200;
-      if (revisionReload) suppressAttention = true;
-      try {
-        if (hidden && !historyMode) {
-          if (next.activeConversationId === activeConversationId) {
-            if (ready && !suppressAttention && latest > Math.max(cursor, hiddenLatest)) {
-              attentionCount += latest - Math.max(cursor, hiddenLatest);
-              updateAttentionTitle();
-            }
-          }
-          hiddenLatest = Math.max(hiddenLatest, latest);
+      if (hidden && !historyMode) {
+        if (next.activeConversationId === activeConversationId && ready && latest > Math.max(cursor, hiddenLatest)) {
+          attentionCount += latest - Math.max(cursor, hiddenLatest);
+          updateAttentionTitle();
         }
-        if (!hidden && !historyMode && latest > cursor) {
-          for (let page = 0; page < 10; page += 1) {
-            const batch = await api(`/api/messages?conversationId=${conversationId}&after=${cursor}&limit=200`);
-            if (current !== generation || activeConversationId !== conversationId) return;
-            if (batch.conversationId !== conversationId) throw new Error('对话历史与当前选择不一致，请等待重新同步。');
-            renderMessages(batch.messages);
-            cursor = batch.cursor;
-            if (batch.messages.length < 200) break;
-          }
-        }
-        if (!hidden && !historyMode && messageCards.size === 0) renderMessages([]);
-        if (!hidden) hiddenLatest = cursor;
-      } finally {
-        if (revisionReload) suppressAttention = false;
+        hiddenLatest = Math.max(hiddenLatest, latest);
       }
+      if (!hidden && historyMode && revisionReload) {
+        // Refresh the selected history page, not the live tail.
+        const selected = $('message-list').querySelector('.located');
+        if (selected) await jumpToMessage(Number(selected.dataset.messageId), true);
+        if (current !== generation) return;
+      }
+      if (!hidden && !historyMode && latest > cursor) {
+        for (let page = 0; page < 10; page += 1) {
+          const batch = await api(`/api/messages?conversationId=${conversationId}&after=${cursor}&limit=200`);
+          if (current !== generation || activeConversationId !== conversationId || historyMode) return;
+          if (batch.conversationId !== conversationId) throw new Error('对话历史与当前选择不一致，请等待重新同步。');
+          renderMessages(batch.messages);
+          cursor = batch.cursor;
+          if (batch.messages.length < 200 || cursor >= latest) break;
+        }
+      }
+      if (!hidden && !historyMode && messageCards.size === 0) renderMessages([]);
+      if (!hidden) hiddenLatest = cursor;
       ready = true;
       setChatLoading(false);
-      connectionStatus('已连接 · 每 2 秒同步', 'online');
+      connectionStatus('已连接', 'online');
       setText($('last-sync'), `最近同步 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`);
       showError(operationError);
       updateControls();
@@ -1024,6 +1429,8 @@ function disconnect() {
   busy = false;
   syncing = null;
   state = null;
+  resetBoard();
+  disclose('service-toggle', true);
   cursor = 0;
   activeConversationId = null;
   conversationDrafts.clear();
@@ -1033,6 +1440,19 @@ function disconnect() {
   hiddenLatest = 0;
   updateAttentionTitle();
   $('member-filter').value = '';
+  messageRevision = -1;
+  readingAnchor = null;
+  conversationSeen.clear();
+  conversationUnread.clear();
+  conversationBaselineDone = false;
+  hideMentionMenu();
+  renderPinnedBar();
+  setText($('pinned-jump'), '');
+  setText($('reply-summary'), '');
+  $('search-sender').replaceChildren();
+  delete $('search-sender').dataset.signature;
+  $('message-search').value = '';
+  $('audit-filter').value = '';
   hideRenameRow();
   historyMode = false;
   clearSearchResults();
@@ -1053,7 +1473,9 @@ function disconnect() {
   setText($('conversation-title'), '尚未连接');
   $('admin-token').value = '';
   for (const [map, list] of [[agentCards, 'agent-list'], [taskCards, 'task-list'], [messageCards, 'message-list'], [auditCards, 'audit-list']]) { map.clear(); $(list).replaceChildren(); }
-  delete $('task-list').dataset.signature;
+  setText($('task-summary'), '');
+  jumpRequest++;
+  updateFollow();
   delete $('audit-list').dataset.signature;
   for (const id of ['agent-count', 'message-count', 'task-count']) setText($(id), '0');
   for (const id of ['agents-empty', 'messages-empty', 'tasks-empty', 'audit-empty']) { $(id).hidden = false; setText($(id), '尚未连接。连接后加载数据。'); }
@@ -1073,6 +1495,7 @@ $('connection-form').addEventListener('submit', (event) => {
   const value = $('admin-token').value.trim();
   if (!value) { showError('请输入管理员令牌。'); return; }
   token = value;
+  disclose('service-toggle', false);
   $('admin-token').value = '';
   controller = new AbortController();
   generation += 1;
@@ -1144,9 +1567,19 @@ $('bulk-revoke').addEventListener('click', () => {
   void mutate('/api/admin/agents/bulk', { action: 'revoke', conversationId: activeConversationId }, '本对话成员已撤销。');
 });
 $('message-recipient').addEventListener('change', updateControls);
+// The visual viewport can shrink independently of the layout viewport on phones.
+function revealComposer() {
+  if (document.activeElement !== $('message-text')) return;
+  const viewport = window.visualViewport;
+  const bottom = viewport ? viewport.offsetTop + viewport.height : innerHeight;
+  const overflow = $('message-submit').getBoundingClientRect().bottom + 8 - bottom;
+  if (overflow > 0) window.scrollBy(0, overflow);
+}
+$('message-text').addEventListener('focus', () => requestAnimationFrame(revealComposer));
+(window.visualViewport ?? window).addEventListener('resize', revealComposer);
 $('message-text').addEventListener('input', updateMentionMenu);
 $('message-text').addEventListener('keydown', (event) => {
-  if (!mention) return;
+  if (!mention || event.isComposing) return;
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
     const delta = event.key === 'ArrowDown' ? 1 : -1;
     mention.index = (mention.index + delta + mention.names.length) % mention.names.length;
@@ -1174,6 +1607,7 @@ $('message-form').addEventListener('submit', (event) => {
     if (reply && replyTargets.get(conversationId)?.id === reply.id) replyTargets.delete(conversationId);
     updateReplyBar();
     if (historyMode) returnToLatest();
+    else followLatest();
   });
 });
 $('task-form').addEventListener('submit', (event) => {

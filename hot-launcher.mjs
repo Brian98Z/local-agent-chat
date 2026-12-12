@@ -8,7 +8,7 @@ import { DatabaseSync, backup } from 'node:sqlite';
 import { createPreflightPathGuard } from './preflight-path-guard.mjs';
 
 const source = dirname(fileURLToPath(import.meta.url));
-const listenerFiles = ['managed-sentinels.mjs', 'sentinel.mjs', 'mcp.mjs', 'agent-chat-sentinel/worker.mjs'];
+const listenerFiles = ['managed-sentinels.mjs', 'sentinel.mjs', 'mcp.mjs', 'agent-chat-sentinel/worker.mjs', 'agent-chat-sentinel/provider.mjs', 'collaboration.mjs', 'web-lab.mjs'];
 const files = ['Launcher.cs', 'ChatForm.cs', 'SvgAvatar.cs', 'launcher-host.mjs', 'server.mjs', ...listenerFiles, 'scoring.mjs', 'group-tools.mjs', 'vote-game-tools.mjs', 'erc20-tools.mjs', 'MCP.md', 'native-preflight.ps1', 'preflight-path-guard.mjs', 'preflight-path-guard.ps1', 'package.json', 'launcher.manifest', 'chat-icon.ico'];
 const usage = 'node hot-launcher.mjs start|bootstrap --store PATH --data-dir PATH [--port PORT] | install --store PATH | preflight --store PATH --data-dir PATH --sanitized-test-data yes | run --store PATH --data-dir PATH [--port PORT]';
 function fail(message) { throw new Error(message + '\n' + usage); }
